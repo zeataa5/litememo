@@ -5,12 +5,14 @@
  */
 
 import { store } from './store.js';
+import { pickNativePhotos, bindNativeKeyboardSync } from './nativeBridge.js';
 
 export class KeyboardToolbar {
   constructor(elements, handlers = {}) {
     this.el = elements;
     this.handlers = handlers;
     this.bindViewportTracking();
+    bindNativeKeyboardSync();
     this.bindButtons();
   }
 
@@ -52,12 +54,10 @@ export class KeyboardToolbar {
 
       switch (action) {
         case 'album':
-          this.el.albumInput.value = '';
-          this.el.albumInput.click();
+          this.handlePhotoAction('album');
           break;
         case 'camera':
-          this.el.cameraInput.value = '';
-          this.el.cameraInput.click();
+          this.handlePhotoAction('camera');
           break;
         case 'todo':
         case 'heading':
@@ -100,9 +100,26 @@ export class KeyboardToolbar {
     });
   }
 
+  async handlePhotoAction(source) {
+    try {
+      const nativeFiles = await pickNativePhotos(source);
+      if (nativeFiles !== null) {
+        if (nativeFiles.length > 0) {
+          this.handlers.onImageFiles?.(nativeFiles);
+        }
+        return;
+      }
+    } catch (err) {
+      console.error('Native photo picker failed, falling back to file input:', err);
+    }
+
+    const input = source === 'camera' ? this.el.cameraInput : this.el.albumInput;
+    input.value = '';
+    input.click();
+  }
+
   triggerAlbumPicker() {
-    this.el.albumInput.value = '';
-    this.el.albumInput.click();
+    this.handlePhotoAction('album');
   }
 
   updateActiveState(focusedBlock) {

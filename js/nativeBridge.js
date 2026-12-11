@@ -1,0 +1,262 @@
+/**
+ * Capacitor Native Bridge helpers for LiteMemo.
+ *
+ * Keeps all native plugin interactions (Camera, App backButton, Keyboard,
+ * Filesystem + Share) isolated in one place with graceful web fallbacks.
+ */
+
+import { isCapacitorNative } from './storage/index.js';
+
+function getCap() {
+  return typeof window !== 'undefined' ? window.Capacitor : null;
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result || '');
+      const idx = s.indexOf(',');
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    reader.onerror = () => reject(reader.error || new Error('인코딩 실패'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToBlob(rawBase64, mimeType = 'image/jpeg') {
+  const s = String(rawBase64 || '');
+  const idx = s.indexOf(',');
+  const clean = (idx >= 0 ? s.slice(idx + 1) : s).replace(/\s+/g, '');
+  const binary = atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
+}
+
+function isUserCancelledError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('cancel') ||
+    msg.includes('dismiss') ||
+    msg.includes('no image') ||
+    msg.includes('user denied') === false && msg.includes('aborted')
+  );
+}
+
+/**
+ * Picks or captures photos using `@capacitor/camera` when running natively.
+ * Returns:
+ * - `null` when not running on Capacitor native (caller should fall back to `<input type="file">`)
+ * - `[]` when the user cancelled the native picker
+ * - `File[]` ready for `compressImageToWebP`
+ *
+ * @param {'camera' | 'album'} source
+ * @returns {Promise<File[] | null>}
+ */
+export async function pickNativePhotos(source = 'album') {
+  const cap = getCap();
+  const Camera = cap?.Plugins?.Camera;
+  if (!isCapacitorNative(cap) || !Camera) {
+    return null;
+  }
+
+  try {
+    // Multi-select album picker when available
+    if (source === 'album' && typeof Camera.pickImages === 'function') {
+      const res = await Camera.pickImages({
+        quality: 90,
+        limit: 10,
+      });
+      const photos = Array.isArray(res?.photos) ? res.photos : [];
+      const files = [];
+      for (let i = 0; i < photos.length; i++) {
+        const photo = photos[i];
+        const file = await photoResultToFile(photo, `album_${Date.now()}_${i}`);
+        if (file) files.push(file);
+      }
+      return files;
+    }
+
+    if (typeof Camera.getPhoto !== 'function') return null;
+    const photo = await Camera.getPhoto({
+      source: source === 'camera' ? 'CAMERA' : 'PHOTOS',
+      resultType: 'uri',
+      quality: 90,
+      correctOrientation: true,
+      allowEditing: false,
+    });
+    const file = await photoResultToFile(photo, `${source}_${Date.now()}`);
+    return file ? [file] : [];
+  } catch (err) {
+    if (isUserCancelledError(err)) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+async function photoResultToFile(photo, baseName) {
+  if (!photo) return null;
+  const ext = (photo.format || 'jpeg').toLowerCase().replace('jpg', 'jpeg');
+  const mime = `image/${ext === 'png' || ext === 'webp' || ext === 'gif' ? ext : 'jpeg'}`;
+
+  if (photo.webPath) {
+    const res = await fetch(photo.webPath);
+    const blob = await res.blob();
+    const finalMime = blob.type && blob.type.startsWith('image/') ? blob.type : mime;
+    return new File([blob], `${baseName}.${ext}`, { type: finalMime });
+  }
+
+  if (photo.base64String) {
+    const blob = base64ToBlob(photo.base64String, mime);
+    return new File([blob], `${baseName}.${ext}`, { type: mime });
+  }
+
+  return null;
+}
+
+/**
+ * Shares or downloads a binary Blob (e.g. compressed WebP image) cleanly
+ * on Capacitor native (Filesystem CACHE + Share) or web (download link / Web Share).
+ */
+export async function shareOrDownloadBlob({ blob, fileName, title = '라이트메모 이미지' }) {
+  if (!blob) throw new Error('저장할 데이터가 없습니다.');
+  const cap = getCap();
+
+  if (isCapacitorNative(cap) && cap?.Plugins?.Filesystem && cap?.Plugins?.Share) {
+    const base64 = await blobToBase64(blob);
+    const written = await cap.Plugins.Filesystem.writeFile({
+      path: fileName,
+      data: base64,
+      directory: 'CACHE',
+    });
+    await cap.Plugins.Share.share({
+      title,
+      url: written.uri,
+      dialogTitle: `${title} 저장 / 공유`,
+    });
+    return 'shared';
+  }
+
+  // Standard browser download (most reliable across desktop & mobile web)
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return 'downloaded';
+}
+
+/**
+ * Shares plain text via native Capacitor Share, Web Share API, or clipboard fallback.
+ * @returns {Promise<'shared' | 'copied'>}
+ */
+export async function shareOrCopyText({ title, text }) {
+  const cap = getCap();
+
+  if (isCapacitorNative(cap) && cap?.Plugins?.Share) {
+    await cap.Plugins.Share.share({ title, text, dialogTitle: title });
+    return 'shared';
+  }
+
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    try {
+      await navigator.share({ title, text });
+      return 'shared';
+    } catch (err) {
+      if (isUserCancelledError(err)) return 'shared';
+    }
+  }
+
+  await copyTextToClipboard(text);
+  return 'copied';
+}
+
+/**
+ * Copies text to clipboard with a safe fallback for older WebViews.
+ */
+export async function copyTextToClipboard(text) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      /* fall back to execCommand below */
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  ta.remove();
+}
+
+/**
+ * Binds Android hardware/gesture back button handling for Capacitor native apps.
+ * Closes open overlays in priority order; double-tap exits cleanly.
+ *
+ * @param {() => boolean} tryCloseTopOverlay - Returns true if an overlay was closed
+ * @param {(msg: string) => void} onToast
+ */
+export function bindNativeBackButton(tryCloseTopOverlay, onToast) {
+  const cap = getCap();
+  const App = cap?.Plugins?.App;
+  if (!isCapacitorNative(cap) || typeof App?.addListener !== 'function') {
+    return null;
+  }
+
+  let lastBackAt = 0;
+  return App.addListener('backButton', () => {
+    if (tryCloseTopOverlay()) {
+      lastBackAt = 0;
+      return;
+    }
+    const now = Date.now();
+    if (now - lastBackAt < 2000) {
+      if (typeof App.exitApp === 'function') {
+        App.exitApp();
+      }
+      return;
+    }
+    lastBackAt = now;
+    onToast?.('한 번 더 누르면 앱이 종료됩니다.');
+  });
+}
+
+/**
+ * Synchronizes native Capacitor Keyboard show/hide events with `--kb-offset`.
+ */
+export function bindNativeKeyboardSync() {
+  const cap = getCap();
+  const Keyboard = cap?.Plugins?.Keyboard;
+  if (!isCapacitorNative(cap) || typeof Keyboard?.addListener !== 'function') {
+    return;
+  }
+  const root = document.documentElement;
+  Keyboard.addListener('keyboardWillShow', (info) => {
+    const h = Number(info?.keyboardHeight) || 0;
+    if (h > 0) {
+      document.body.classList.add('keyboard-open');
+      // Only set offset if visualViewport didn't already shrink the layout viewport
+      const vv = window.visualViewport;
+      const vvOffset = vv ? Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop))) : 0;
+      if (vvOffset < 40) {
+        root.style.setProperty('--kb-offset', `${Math.round(h)}px`);
+      }
+    }
+  });
+  Keyboard.addListener('keyboardWillHide', () => {
+    document.body.classList.remove('keyboard-open');
+    root.style.setProperty('--kb-offset', '0px');
+  });
+}

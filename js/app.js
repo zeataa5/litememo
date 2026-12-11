@@ -5,6 +5,7 @@
 import { store, noteToMarkdown } from './store.js';
 import { getStorageAdapter } from './db.js';
 import { isCapacitorNative } from './storage/index.js';
+import { bindNativeBackButton } from './nativeBridge.js';
 import { BlockEditor } from './editor.js';
 import { KeyboardToolbar } from './toolbar.js';
 import { SidebarDrawer } from './sidebar.js';
@@ -129,6 +130,7 @@ async function bootstrap() {
       lightboxImg: document.getElementById('lightboxImg'),
       lightboxInfo: document.getElementById('lightboxInfo'),
       lightboxClose: document.getElementById('lightboxCloseBtn'),
+      lightboxSaveBtn: document.getElementById('lightboxSaveBtn'),
     },
     {
       onToast: showToast,
@@ -318,6 +320,37 @@ async function bootstrap() {
       setTimeout(() => showToast(reminder, { multiline: true, duration: 6500 }), 1500);
     }
   });
+
+  // Native Capacitor Android backButton handler (closes overlays before exiting)
+  bindNativeBackButton(() => {
+    if (editor.isLightboxOpen()) {
+      editor.closeLightbox();
+      return true;
+    }
+    const restoreModal = document.getElementById('restoreModal');
+    if (restoreModal && !restoreModal.hidden) {
+      sidebar.closeRestoreModal();
+      return true;
+    }
+    const templateModal = document.getElementById('templateModal');
+    if (templateModal && !templateModal.hidden) {
+      templateModal.hidden = true;
+      return true;
+    }
+    if (!moreMenu.hidden) {
+      moreMenu.hidden = true;
+      return true;
+    }
+    if (editor.hasOpenPopover()) {
+      editor.closePopovers();
+      return true;
+    }
+    if (sidebar.isOpen && window.innerWidth < 960) {
+      sidebar.close();
+      return true;
+    }
+    return false;
+  }, showToast);
 
   // Native Capacitor lifecycle hook: flush immediately when app goes to background
   const cap = typeof window !== 'undefined' ? window.Capacitor : null;

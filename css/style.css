@@ -1488,10 +1488,34 @@ body.keyboard-open .keyboard-toolbar {
   box-shadow: var(--shadow-lg);
 }
 
+.lightbox-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
 .lightbox-info {
   color: rgba(255, 255, 255, 0.85);
   font-size: 12.8px;
   text-align: center;
+}
+
+.lightbox-action-btn {
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-size: 12.4px;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  transition: background 0.15s ease;
+}
+
+.lightbox-action-btn:hover {
+  background: rgba(255, 255, 255, 0.26);
 }
 
 .modal-backdrop {

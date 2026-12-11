@@ -9,9 +9,10 @@
  */
 
 import { createBlock, countChecklistStats, store } from './store.js';
-import { getImageUrl, saveImageRecord, cleanupOrphanImages } from './db.js';
+import { getImageRecord, getImageUrl, saveImageRecord, cleanupOrphanImages } from './db.js';
 import { ALLOWED_BLOCK_TYPES } from './backupValidator.js';
 import { compressImageToWebP, formatBytes } from './imageCompressor.js';
+import { shareOrDownloadBlob } from './nativeBridge.js';
 import { uid } from './store.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -68,6 +69,7 @@ export class BlockEditor {
     this.el = elements;
     this.callbacks = callbacks;
     this.focusedBlockId = null;
+    this.lightboxBlock = null;
     this.slashState = {
       open: false,
       blockId: null,
@@ -221,8 +223,9 @@ export class BlockEditor {
       this.callbacks.onToast?.('메모를 영구 삭제했습니다.');
     });
 
-    // Lightbox close
+    // Lightbox close & save/share
     this.el.lightboxClose.addEventListener('click', () => this.closeLightbox());
+    this.el.lightboxSaveBtn?.addEventListener('click', () => this.saveLightboxImage());
     this.el.lightbox.addEventListener('click', (e) => {
       if (e.target === this.el.lightbox) this.closeLightbox();
     });
@@ -1261,6 +1264,7 @@ export class BlockEditor {
   /* ==================== LIGHTBOX ==================== */
 
   openLightbox(url, block) {
+    this.lightboxBlock = block;
     this.el.lightboxImg.src = url;
     const meta = block.meta || {};
     const infoParts = [];
@@ -1275,10 +1279,50 @@ export class BlockEditor {
     this.el.lightbox.hidden = false;
   }
 
+  async saveLightboxImage() {
+    const block = this.lightboxBlock;
+    if (!block?.imageId) return;
+    try {
+      const record = await getImageRecord(block.imageId);
+      if (!record?.blob) {
+        this.callbacks.onToast?.('저장할 이미지를 찾지 못했습니다.');
+        return;
+      }
+      const ext = record.mimeType === 'image/jpeg' ? 'jpg' : record.mimeType === 'image/png' ? 'png' : 'webp';
+      const safeCap = (block.caption || '').replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 32);
+      const fileName = `${safeCap || block.imageId}.${ext}`;
+      const outcome = await shareOrDownloadBlob({
+        blob: record.blob,
+        fileName,
+        title: safeCap || '라이트메모 이미지',
+      });
+      this.callbacks.onToast?.(
+        outcome === 'shared' ? '이미지 공유 창을 열었습니다.' : '압축 이미지를 저장했습니다.'
+      );
+    } catch (err) {
+      console.error(err);
+      this.callbacks.onToast?.('이미지 저장 중 오류가 발생했습니다.');
+    }
+  }
+
   closeLightbox() {
     if (this.el.lightbox.hidden) return;
     this.el.lightbox.hidden = true;
     this.el.lightboxImg.src = '';
+    this.lightboxBlock = null;
+  }
+
+  isLightboxOpen() {
+    return !this.el.lightbox.hidden;
+  }
+
+  hasOpenPopover() {
+    return this.slashState.open || !this.el.iconPopover.hidden;
+  }
+
+  closePopovers() {
+    this.closeSlashMenu();
+    this.el.iconPopover.hidden = true;
   }
 
   autoResizeTextarea(ta) {
