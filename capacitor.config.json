@@ -1,0 +1,21 @@
+{
+  "appId": "com.litememo.app",
+  "appName": "라이트메모",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "iosScheme": "capacitor"
+  },
+  "plugins": {
+    "Keyboard": {
+      "resize": "native",
+      "style": "DEFAULT",
+      "resizeOnFullScreen": true
+    },
+    "CapacitorSQLite": {
+      "iosDatabaseLocation": "Library/CapacitorDatabase",
+      "iosIsEncryption": false,
+      "androidIsEncryption": false
+    }
+  }
+}

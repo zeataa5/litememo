@@ -1,0 +1,29 @@
+{
+  "name": "litememo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "LiteMemo — 모바일 경량 노션 스타일 메모앱 (Web PWA + Capacitor Native)",
+  "scripts": {
+    "web:prepare": "node scripts/prepare-web.mjs",
+    "cap:sync": "npm run web:prepare && npx cap sync",
+    "cap:add:android": "npm run web:prepare && npx cap add android && npx cap sync android",
+    "cap:add:ios": "npm run web:prepare && npx cap add ios && npx cap sync ios",
+    "cap:open:android": "npx cap open android",
+    "cap:open:ios": "npx cap open ios"
+  },
+  "dependencies": {
+    "@capacitor-community/sqlite": "^6.0.2",
+    "@capacitor/app": "^6.0.2",
+    "@capacitor/camera": "^6.1.0",
+    "@capacitor/core": "^6.2.0",
+    "@capacitor/filesystem": "^6.0.2",
+    "@capacitor/keyboard": "^6.0.3",
+    "@capacitor/share": "^6.0.3"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/cli": "^6.2.0",
+    "@capacitor/ios": "^6.2.0"
+  }
+}

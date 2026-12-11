@@ -1,0 +1,12 @@
+# Dependencies & generated Capacitor web bundle
+node_modules/
+dist/
+
+# Generated native platform projects (created via `npm run cap:add:android` / `cap:add:ios`)
+android/
+ios/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.log
