@@ -44,12 +44,13 @@ npm run cap:open:ios
 
 `android/`와 `ios/` 디렉터리는 `.gitignore` 대상이므로, `cap:add:android`, `cap:add:ios`, `cap:sync` 실행 시 `scripts/configure-native.mjs`가 자동으로 호출되어 필수 네이티브 설정을 멱등하게 적용합니다.
 
-### 1. Android 자동 백업 비활성화 (`AndroidManifest.xml`)
+### 1. Android 자동 백업·기기 전송 비활성화 (`AndroidManifest.xml` & `data_extraction_rules.xml`)
 
-- **자동 패치 항목:** `android/app/src/main/AndroidManifest.xml`의 `<application>` 태그에 아래 속성을 자동 적용합니다.
+- **자동 패치 항목:** `android/app/src/main/AndroidManifest.xml`의 `<application>` 태그에 아래 속성을 적용하고, Android 12+(API 31+)용 `android/app/src/main/res/xml/data_extraction_rules.xml`을 생성합니다.
   - `android:allowBackup="false"`
   - `android:fullBackupContent="false"`
-- **배경:** Android Auto Backup은 앱당 **25MB 용량 제한**이 있어 이미지가 포함된 SQLite DB와 첨부 파일 백업이 중단되거나 복원 시 데이터 손상이 발생할 수 있습니다. `@capacitor-community/sqlite` 공식 문서에서도 `android:allowBackup="false"` 설정을 권장합니다.
+  - `android:dataExtractionRules="@xml/data_extraction_rules"` (`cloud-backup`·`device-transfer` 모두 DB/파일 제외)
+- **배경:** Android Auto Backup은 앱당 **25MB 용량 제한**이 있으며, Android 12+에서는 `allowBackup="false"`만으로 기기 간 전송(device-to-device transfer)이 차단되지 않습니다. `@capacitor-community/sqlite` 공식 문서에서도 `allowBackup="false"`와 `dataExtractionRules` 설정을 함께 권장합니다.
 - **권장 백업 방법:** 기기 이전이나 백업이 필요할 때는 앱 내 사이드바의 **JSON 백업** 기능을 사용하세요.
 
 ### 2. iOS 카메라·사진 보관함 권한 문구 (`Info.plist`)
@@ -62,11 +63,10 @@ npm run cap:open:ios
 ### 3. iOS SQLite 경로 및 iCloud 백업 정책 (`capacitor.config.json`)
 
 - **기본 설정 (`Library/CapacitorDatabase` — iCloud 백업 포함):**
-  - `capacitor.config.json`의 `plugins.CapacitorSQLite.iosDatabaseLocation`은 기본값으로 `"Library/CapacitorDatabase"`로 설정되어 있습니다.
+  - `capacitor.config.json`의 `plugins.CapacitorSQLite.iosDatabaseLocation`은 `"Library/CapacitorDatabase"`로 설정되어 있습니다.
   - 이 경로는 iCloud 백업 대상에 포함되며, 첨부 이미지를 저장하는 `@capacitor/filesystem`의 `Directory.DATA`(iOS `Documents/`) 역시 iCloud 백업 대상이므로 **메모 DB와 첨부 이미지의 백업 정책이 일관되게 유지**됩니다.
-- **iCloud 백업에서 제외하려는 경우 (`Library/LocalDatabase`):**
-  - `capacitor.config.json`의 `CapacitorSQLite.iosDatabaseLocation`을 `"Library/LocalDatabase"`로 변경한 뒤 `npm run cap:sync`를 실행하세요.
-  - 단, 이 경우 메모 DB는 iCloud 백업에서 제외되는 반면 `Directory.DATA`(`Documents/`)의 이미지는 계속 백업되어 불일치가 발생할 수 있으므로, 첨부 이미지 저장 디렉터리도 `Directory.DATA` 대신 `Directory.NO_CLOUD`(또는 `Library/NoCloud`)로 함께 맞추는 것을 권장합니다.
+- **iCloud 백업에서 제외하려는 경우:**
+  - SQLite DB 위치를 `Library/Caches` 등 비백업 경로로 바꾸거나 네이티브에서 `NSURLIsExcludedFromBackupKey`를 적용해야 하며, 첨부 이미지도 `@capacitor/filesystem`의 `Directory.LibraryNoCloud`(`'LIBRARY_NO_CLOUD'`)로 함께 맞춰 DB와 이미지의 백업 상태가 어긋나지 않도록 관리해야 합니다.
 
 ## 네이티브에서 자동으로 활성화되는 동작
 

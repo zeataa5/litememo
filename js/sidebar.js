@@ -93,25 +93,32 @@ export class SidebarDrawer {
         if (isCapacitorNative(cap) && cap?.Plugins?.Filesystem && cap?.Plugins?.Share) {
           let writtenUri = null;
           let isFirstChunk = true;
-          result = await exportBackupStream(async (chunk) => {
-            if (isFirstChunk) {
-              isFirstChunk = false;
-              const written = await cap.Plugins.Filesystem.writeFile({
-                path: fileName,
-                data: chunk,
-                directory: 'CACHE',
-                encoding: 'utf8',
-              });
-              writtenUri = written.uri;
-            } else {
-              await cap.Plugins.Filesystem.appendFile({
-                path: fileName,
-                data: chunk,
-                directory: 'CACHE',
-                encoding: 'utf8',
-              });
+          try {
+            result = await exportBackupStream(async (chunk) => {
+              if (isFirstChunk) {
+                isFirstChunk = false;
+                const written = await cap.Plugins.Filesystem.writeFile({
+                  path: fileName,
+                  data: chunk,
+                  directory: 'CACHE',
+                  encoding: 'utf8',
+                });
+                writtenUri = written.uri;
+              } else {
+                await cap.Plugins.Filesystem.appendFile({
+                  path: fileName,
+                  data: chunk,
+                  directory: 'CACHE',
+                  encoding: 'utf8',
+                });
+              }
+            });
+          } catch (streamErr) {
+            if (!isFirstChunk) {
+              cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(() => {});
             }
-          });
+            throw streamErr;
+          }
           await cap.Plugins.Share.share({
             title: fileName,
             url: writtenUri,
@@ -120,7 +127,7 @@ export class SidebarDrawer {
         } else {
           const parts = [];
           result = await exportBackupStream((chunk) => {
-            parts.push(chunk);
+            parts.push(new Blob([chunk]));
           });
           const blob = new Blob(parts, { type: 'application/json;charset=utf-8' });
           const url = URL.createObjectURL(blob);

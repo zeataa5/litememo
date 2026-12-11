@@ -46,7 +46,7 @@ export class IndexedDbStorageAdapter {
   openDB() {
     if (this._dbPromise) return this._dbPromise;
 
-    this._dbPromise = new Promise((resolve, reject) => {
+    const promise = new Promise((resolve, reject) => {
       const request = indexedDB.open(this.dbName, this.dbVersion);
 
       request.onupgradeneeded = (event) => {
@@ -94,24 +94,31 @@ export class IndexedDbStorageAdapter {
         const db = request.result;
         db.onversionchange = () => {
           db.close();
-          this._dbPromise = null;
-          this._imageMetaCache = null;
+          if (this._dbPromise === promise) {
+            this._dbPromise = null;
+            this._imageMetaCache = null;
+          }
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('litememo:db-versionchange'));
           }
         };
         db.onclose = () => {
-          this._dbPromise = null;
+          if (this._dbPromise === promise) {
+            this._dbPromise = null;
+          }
         };
         resolve(db);
       };
       request.onerror = () => {
-        this._dbPromise = null;
+        if (this._dbPromise === promise) {
+          this._dbPromise = null;
+        }
         reject(request.error);
       };
     });
 
-    return this._dbPromise;
+    this._dbPromise = promise;
+    return promise;
   }
 
   async init() {

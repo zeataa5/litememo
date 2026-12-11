@@ -246,7 +246,16 @@ export function bindNativeBackButton(tryCloseTopOverlay, onToast, onBeforeExit) 
           }
         }
       } finally {
-        App.exitApp?.();
+        try {
+          if (typeof App.exitApp === 'function') {
+            await App.exitApp();
+          } else {
+            exiting = false;
+          }
+        } catch (err) {
+          console.error('Error during App.exitApp:', err);
+          exiting = false;
+        }
       }
       return;
     }

@@ -8,17 +8,44 @@
  *   node scripts/configure-native.mjs --root <dir>
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ANDROID_MANIFEST_REL = ['android', 'app', 'src', 'main', 'AndroidManifest.xml'];
+const ANDROID_DATA_EXTRACTION_REL = [
+  'android',
+  'app',
+  'src',
+  'main',
+  'res',
+  'xml',
+  'data_extraction_rules.xml',
+];
 const IOS_INFO_PLIST_REL = ['ios', 'App', 'App', 'Info.plist'];
 
 const ANDROID_APPLICATION_ATTRS = [
   ['android:allowBackup', 'false'],
   ['android:fullBackupContent', 'false'],
+  ['android:dataExtractionRules', '@xml/data_extraction_rules'],
 ];
+
+const ANDROID_DATA_EXTRACTION_XML = `<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+  <cloud-backup>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+  </cloud-backup>
+  <device-transfer>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+  </device-transfer>
+</data-extraction-rules>
+`;
 
 const IOS_USAGE_DESCRIPTIONS = [
   [
@@ -132,12 +159,17 @@ export function patchIosInfoPlist(content) {
 
   for (const [key, description] of IOS_USAGE_DESCRIPTIONS) {
     const xmlValue = escapeXml(description);
+    // Match XML comments first so commented-out <key> entries are skipped untouched.
     const existingEntryRe = new RegExp(
-      `(<key>\\s*${escapeRegExp(key)}\\s*</key>\\s*)(?:<string>[\\s\\S]*?</string>|<string\\s*/>)`,
+      `<!--([\\s\\S]*?)-->|(<key>\\s*${escapeRegExp(key)}\\s*</key>(?:\\s|<!--[^>]*-->)*)(?:<string>[\\s\\S]*?</string>|<string\\s*/>)`,
+      'g',
     );
 
     let found = false;
-    updated = updated.replace(existingEntryRe, (_, prefix) => {
+    updated = updated.replace(existingEntryRe, (fullMatch, commentBody, prefix) => {
+      if (commentBody !== undefined) {
+        return fullMatch;
+      }
       found = true;
       return `${prefix}<string>${xmlValue}</string>`;
     });
@@ -188,17 +220,28 @@ export function configureAndroidManifest(rootDir) {
 
   const original = readFileSync(manifestPath, 'utf8');
   const updated = patchAndroidManifest(original);
+  let status = 'unchanged';
 
   if (updated !== original) {
     writeFileSync(manifestPath, updated, 'utf8');
+    status = 'updated';
     console.log(
-      `[configure-native] Updated ${manifestPath} (android:allowBackup="false", android:fullBackupContent="false").`,
+      `[configure-native] Updated ${manifestPath} (allowBackup="false", fullBackupContent="false", dataExtractionRules).`,
     );
-    return { status: 'updated', path: manifestPath };
+  } else {
+    console.log(`[configure-native] ${manifestPath} is already up to date.`);
   }
 
-  console.log(`[configure-native] ${manifestPath} is already up to date.`);
-  return { status: 'unchanged', path: manifestPath };
+  const rulesPath = resolve(rootDir, ...ANDROID_DATA_EXTRACTION_REL);
+  const rulesExisting = existsSync(rulesPath) ? readFileSync(rulesPath, 'utf8') : null;
+  if (rulesExisting !== ANDROID_DATA_EXTRACTION_XML) {
+    mkdirSync(dirname(rulesPath), { recursive: true });
+    writeFileSync(rulesPath, ANDROID_DATA_EXTRACTION_XML, 'utf8');
+    status = 'updated';
+    console.log(`[configure-native] Wrote ${rulesPath} (Android 12+ backup/transfer exclusions).`);
+  }
+
+  return { status, path: manifestPath, rulesPath };
 }
 
 export function configureIosInfoPlist(rootDir) {
