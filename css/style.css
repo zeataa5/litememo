@@ -1582,6 +1582,13 @@ body.keyboard-open .keyboard-toolbar {
   text-overflow: ellipsis;
 }
 
+.toast.is-multiline {
+  white-space: normal;
+  border-radius: var(--radius-lg);
+  line-height: 1.5;
+  padding: 10px 16px;
+}
+
 .toast.is-visible {
   opacity: 1;
   transform: translate(-50%, 0);

@@ -6,19 +6,21 @@ import { store, noteToMarkdown } from './store.js';
 import { BlockEditor } from './editor.js';
 import { KeyboardToolbar } from './toolbar.js';
 import { SidebarDrawer } from './sidebar.js';
+import { ensurePersistentStorage, getBackupReminder } from './persistence.js';
 
 const THEME_KEY = 'litememo_theme';
 
 let toastTimer = null;
-function showToast(message) {
+function showToast(message, { multiline = false, duration = 2800 } = {}) {
   const el = document.getElementById('toast');
   if (!el) return;
   el.textContent = message;
+  el.classList.toggle('is-multiline', multiline);
   el.classList.add('is-visible');
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     el.classList.remove('is-visible');
-  }, 2800);
+  }, duration);
 }
 
 function initTheme() {
@@ -300,6 +302,17 @@ async function bootstrap() {
   });
 
   await store.init();
+
+  // Ask the browser not to evict IndexedDB data, then show the status and,
+  // at most once a day, a gentle backup reminder.
+  ensurePersistentStorage().then((persisted) => {
+    sidebar.refreshPersistStatus();
+    const hasContent = store.notes.some((n) => !n.trashed);
+    const reminder = getBackupReminder({ persisted, hasContent });
+    if (reminder) {
+      setTimeout(() => showToast(reminder, { multiline: true, duration: 6500 }), 1500);
+    }
+  });
 
   // Register lightweight offline Service Worker (when served via HTTP/HTTPS)
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
