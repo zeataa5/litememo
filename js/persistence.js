@@ -8,6 +8,8 @@
  * the user toward a JSON backup at most once a day.
  */
 
+import { isCapacitorNative } from './storage/index.js';
+
 const LAST_BACKUP_KEY = 'litememo_last_backup_at';
 const FIRST_SEEN_KEY = 'litememo_first_seen_at';
 const LAST_REMINDER_KEY = 'litememo_last_backup_reminder_at';
@@ -43,6 +45,7 @@ function writeTs(key, value = Date.now()) {
  */
 export async function ensurePersistentStorage() {
   if (!readTs(FIRST_SEEN_KEY)) writeTs(FIRST_SEEN_KEY);
+  if (isCapacitorNative()) return true;
   if (!hasStorageManager() || typeof navigator.storage.persisted !== 'function') {
     return null;
   }
@@ -57,10 +60,13 @@ export async function ensurePersistentStorage() {
 
 /**
  * Current persistence status plus browser-wide usage / quota (if available).
- * @returns {Promise<{persisted: boolean|null, usage: number|null, quota: number|null}>}
+ * @returns {Promise<{persisted: boolean|null, native: boolean, usage: number|null, quota: number|null}>}
  */
 export async function getPersistenceInfo() {
-  const info = { persisted: null, usage: null, quota: null };
+  if (isCapacitorNative()) {
+    return { persisted: true, native: true, usage: null, quota: null };
+  }
+  const info = { persisted: null, native: false, usage: null, quota: null };
   if (!hasStorageManager()) return info;
   try {
     if (typeof navigator.storage.persisted === 'function') {

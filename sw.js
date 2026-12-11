@@ -1,4 +1,4 @@
-const CACHE_NAME = 'litememo-v5';
+const CACHE_NAME = 'litememo-v6';
 const ASSETS = [
   './',
   './index.html',
@@ -9,6 +9,8 @@ const ASSETS = [
   './js/backupValidator.js',
   './js/storage/adapter.js',
   './js/storage/indexedDbAdapter.js',
+  './js/storage/capacitorAdapter.js',
+  './js/storage/index.js',
   './js/imageCompressor.js',
   './js/store.js',
   './js/editor.js',

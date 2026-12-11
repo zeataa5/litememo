@@ -7,6 +7,7 @@
 import { store, extractNotePreview, countChecklistStats } from './store.js';
 import { exportBackupJSON, importBackupJSON } from './db.js';
 import { validateBackupPayload } from './backupValidator.js';
+import { isCapacitorNative } from './storage/index.js';
 import { formatBytes } from './imageCompressor.js';
 import { getPersistenceInfo, recordBackup, getLastBackupAt } from './persistence.js';
 
@@ -64,19 +65,36 @@ export class SidebarDrawer {
         this.callbacks.onToast?.('JSON 백업 파일 생성 중…');
         const payload = await exportBackupJSON();
         const json = JSON.stringify(payload, null, 2);
-        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
 
         const now = new Date();
         const pad = (n) => String(n).padStart(2, '0');
         const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `litememo-backup-${stamp}.json`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+        const fileName = `litememo-backup-${stamp}.json`;
+
+        const cap = typeof window !== 'undefined' ? window.Capacitor : null;
+        if (isCapacitorNative(cap) && cap?.Plugins?.Filesystem && cap?.Plugins?.Share) {
+          const written = await cap.Plugins.Filesystem.writeFile({
+            path: fileName,
+            data: json,
+            directory: 'CACHE',
+            encoding: 'utf8',
+          });
+          await cap.Plugins.Share.share({
+            title: fileName,
+            url: written.uri,
+            dialogTitle: '라이트메모 JSON 백업 내보내기',
+          });
+        } else {
+          const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        }
         recordBackup();
         this.refreshPersistStatus();
 
@@ -361,7 +379,10 @@ export class SidebarDrawer {
     if (!el) return;
     const info = await getPersistenceInfo();
     let label;
-    if (info.persisted === true) {
+    if (info.native) {
+      el.dataset.state = 'persisted';
+      label = '기기 영구 보관됨';
+    } else if (info.persisted === true) {
       el.dataset.state = 'persisted';
       label = '영구 보관됨';
     } else if (info.persisted === false) {

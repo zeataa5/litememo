@@ -7,10 +7,10 @@
  */
 
 import { assertStorageAdapter } from './storage/adapter.js';
-import { createIndexedDbAdapter } from './storage/indexedDbAdapter.js';
+import { createDefaultStorageAdapter } from './storage/index.js';
 import { validateBackupPayload } from './backupValidator.js';
 
-let activeAdapter = createIndexedDbAdapter();
+let activeAdapter = createDefaultStorageAdapter();
 
 /**
  * Returns the currently active StorageAdapter.

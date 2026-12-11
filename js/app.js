@@ -3,6 +3,8 @@
  */
 
 import { store, noteToMarkdown } from './store.js';
+import { getStorageAdapter } from './db.js';
+import { isCapacitorNative } from './storage/index.js';
 import { BlockEditor } from './editor.js';
 import { KeyboardToolbar } from './toolbar.js';
 import { SidebarDrawer } from './sidebar.js';
@@ -235,7 +237,7 @@ async function bootstrap() {
   document.getElementById('manualSaveBtn').addEventListener('click', async () => {
     moreMenu.hidden = true;
     await store.flushSave('수동 즉시 저장');
-    showToast('IndexedDB에 즉시 저장했습니다.');
+    showToast(`${getStorageAdapter().label}에 즉시 저장했습니다.`);
   });
 
   document.getElementById('trashNoteBtn').addEventListener('click', async () => {
@@ -317,8 +319,22 @@ async function bootstrap() {
     }
   });
 
-  // Register lightweight offline Service Worker (when served via HTTP/HTTPS)
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  // Native Capacitor lifecycle hook: flush immediately when app goes to background
+  const cap = typeof window !== 'undefined' ? window.Capacitor : null;
+  if (isCapacitorNative(cap) && typeof cap?.Plugins?.App?.addListener === 'function') {
+    cap.Plugins.App.addListener('appStateChange', ({ isActive }) => {
+      if (!isActive && store.dirty) {
+        store.flushSave('앱 백그라운드 즉시 저장');
+      }
+    });
+  }
+
+  // Register lightweight offline Service Worker (web/PWA only, skipped inside native Capacitor)
+  if (
+    !isCapacitorNative(cap) &&
+    'serviceWorker' in navigator &&
+    location.protocol.startsWith('http')
+  ) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 }
