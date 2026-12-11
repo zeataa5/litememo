@@ -6,9 +6,10 @@
   "description": "LiteMemo — 모바일 경량 노션 스타일 메모앱 (Web PWA + Capacitor Native)",
   "scripts": {
     "web:prepare": "node scripts/prepare-web.mjs",
-    "cap:sync": "npm run web:prepare && npx cap sync",
-    "cap:add:android": "npm run web:prepare && npx cap add android && npx cap sync android",
-    "cap:add:ios": "npm run web:prepare && npx cap add ios && npx cap sync ios",
+    "cap:configure": "node scripts/configure-native.mjs",
+    "cap:sync": "npm run web:prepare && npx cap sync && npm run cap:configure",
+    "cap:add:android": "npm run web:prepare && npx cap add android && npx cap sync android && npm run cap:configure",
+    "cap:add:ios": "npm run web:prepare && npx cap add ios && npx cap sync ios && npm run cap:configure",
     "cap:open:android": "npx cap open android",
     "cap:open:ios": "npx cap open ios"
   },

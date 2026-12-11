@@ -29,13 +29,44 @@ npm run cap:add:ios
 ## 코드 수정 후 네이티브 앱 반영 및 실행
 
 ```bash
-# dist/ 갱신 + 네이티브 프로젝트 동기화
+# dist/ 갱신 + 네이티브 프로젝트 동기화 + 네이티브 설정 자동 패치
 npm run cap:sync
+
+# 네이티브 설정 패치만 단독 실행 (멱등)
+npm run cap:configure
 
 # IDE에서 열기
 npm run cap:open:android
 npm run cap:open:ios
 ```
+
+## 네이티브 자동 설정 (`npm run cap:configure`)
+
+`android/`와 `ios/` 디렉터리는 `.gitignore` 대상이므로, `cap:add:android`, `cap:add:ios`, `cap:sync` 실행 시 `scripts/configure-native.mjs`가 자동으로 호출되어 필수 네이티브 설정을 멱등하게 적용합니다.
+
+### 1. Android 자동 백업 비활성화 (`AndroidManifest.xml`)
+
+- **자동 패치 항목:** `android/app/src/main/AndroidManifest.xml`의 `<application>` 태그에 아래 속성을 자동 적용합니다.
+  - `android:allowBackup="false"`
+  - `android:fullBackupContent="false"`
+- **배경:** Android Auto Backup은 앱당 **25MB 용량 제한**이 있어 이미지가 포함된 SQLite DB와 첨부 파일 백업이 중단되거나 복원 시 데이터 손상이 발생할 수 있습니다. `@capacitor-community/sqlite` 공식 문서에서도 `android:allowBackup="false"` 설정을 권장합니다.
+- **권장 백업 방법:** 기기 이전이나 백업이 필요할 때는 앱 내 사이드바의 **JSON 백업** 기능을 사용하세요.
+
+### 2. iOS 카메라·사진 보관함 권한 문구 (`Info.plist`)
+
+- **자동 패치 항목:** `ios/App/App/Info.plist`에 아래 3가지 필수 권한 설명 키를 자동 추가/갱신합니다. (누락 시 iOS에서 카메라·앨범 버튼 탭 즉시 앱이 크래시합니다.)
+  - `NSCameraUsageDescription`: `"메모에 사진을 촬영해 첨부하기 위해 카메라 접근 권한이 필요합니다."`
+  - `NSPhotoLibraryUsageDescription`: `"앨범에서 사진을 선택해 메모에 첨부하기 위해 사진 보관함 접근 권한이 필요합니다."`
+  - `NSPhotoLibraryAddUsageDescription`: `"압축 보관된 메모 이미지를 기기 앨범에 저장하기 위해 사진 추가 권한이 필요합니다."`
+
+### 3. iOS SQLite 경로 및 iCloud 백업 정책 (`capacitor.config.json`)
+
+- **기본 설정 (`Library/CapacitorDatabase` — iCloud 백업 포함):**
+  - `capacitor.config.json`의 `plugins.CapacitorSQLite.iosDatabaseLocation`은 기본값으로 `"Library/CapacitorDatabase"`로 설정되어 있습니다.
+  - 이 경로는 iCloud 백업 대상에 포함되며, 첨부 이미지를 저장하는 `@capacitor/filesystem`의 `Directory.DATA`(iOS `Documents/`) 역시 iCloud 백업 대상이므로 **메모 DB와 첨부 이미지의 백업 정책이 일관되게 유지**됩니다.
+- **iCloud 백업에서 제외하려는 경우 (`Library/LocalDatabase`):**
+  - `capacitor.config.json`의 `CapacitorSQLite.iosDatabaseLocation`을 `"Library/LocalDatabase"`로 변경한 뒤 `npm run cap:sync`를 실행하세요.
+  - 단, 이 경우 메모 DB는 iCloud 백업에서 제외되는 반면 `Directory.DATA`(`Documents/`)의 이미지는 계속 백업되어 불일치가 발생할 수 있으므로, 첨부 이미지 저장 디렉터리도 `Directory.DATA` 대신 `Directory.NO_CLOUD`(또는 `Library/NoCloud`)로 함께 맞추는 것을 권장합니다.
 
 ## 네이티브에서 자동으로 활성화되는 동작
 

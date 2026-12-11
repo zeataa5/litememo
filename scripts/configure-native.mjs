@@ -1,0 +1,270 @@
+/**
+ * Idempotently patches generated native Capacitor projects (`android/` and `ios/`)
+ * so required backup and permission settings are preserved even though native
+ * directories are gitignored.
+ *
+ * Usage:
+ *   node scripts/configure-native.mjs
+ *   node scripts/configure-native.mjs --root <dir>
+ */
+
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ANDROID_MANIFEST_REL = ['android', 'app', 'src', 'main', 'AndroidManifest.xml'];
+const IOS_INFO_PLIST_REL = ['ios', 'App', 'App', 'Info.plist'];
+
+const ANDROID_APPLICATION_ATTRS = [
+  ['android:allowBackup', 'false'],
+  ['android:fullBackupContent', 'false'],
+];
+
+const IOS_USAGE_DESCRIPTIONS = [
+  [
+    'NSCameraUsageDescription',
+    '메모에 사진을 촬영해 첨부하기 위해 카메라 접근 권한이 필요합니다.',
+  ],
+  [
+    'NSPhotoLibraryUsageDescription',
+    '앨범에서 사진을 선택해 메모에 첨부하기 위해 사진 보관함 접근 권한이 필요합니다.',
+  ],
+  [
+    'NSPhotoLibraryAddUsageDescription',
+    '압축 보관된 메모 이미지를 기기 앨범에 저장하기 위해 사진 추가 권한이 필요합니다.',
+  ],
+];
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function escapeXml(value) {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function detectEol(content) {
+  return content.includes('\r\n') ? '\r\n' : '\n';
+}
+
+/**
+ * Ensures `<application ...>` in AndroidManifest.xml has:
+ * - `android:allowBackup="false"`
+ * - `android:fullBackupContent="false"`
+ *
+ * Handles multiline tags, single-line tags, self-closing tags, existing
+ * single/double-quoted values, and ignores XML comments.
+ */
+export function patchAndroidManifest(content) {
+  const eol = detectEol(content);
+  const tokenRe = /<!--[\s\S]*?-->|(<application(?=\s|\/?>)(?:"[^"]*"|'[^']*'|[^>"'/])*)(\/?>)/g;
+
+  let matched = false;
+  let match;
+  while ((match = tokenRe.exec(content)) !== null) {
+    if (!match[1]) {
+      // Matched an XML comment; skip it.
+      continue;
+    }
+
+    matched = true;
+    let openBody = match[1];
+    const closeToken = match[2];
+
+    for (const [attrName, attrValue] of ANDROID_APPLICATION_ATTRS) {
+      const existingAttrRe = new RegExp(
+        `(\\s)${escapeRegExp(attrName)}\\s*=\\s*(?:"[^"]*"|'[^']*')`,
+        'g',
+      );
+
+      let found = false;
+      openBody = openBody.replace(existingAttrRe, (_, ws) => {
+        found = true;
+        return `${ws}${attrName}="${attrValue}"`;
+      });
+
+      if (!found) {
+        const trailingWsMatch = openBody.match(/([\r\n \t]*)$/);
+        const trailingWs = trailingWsMatch ? trailingWsMatch[1] : '';
+        const trimmedBody = openBody.slice(0, openBody.length - trailingWs.length);
+
+        if (openBody.includes('\n')) {
+          const indentMatch = openBody.match(/\r?\n([ \t]+)\S/);
+          const indent = indentMatch ? indentMatch[1] : '        ';
+          openBody = `${trimmedBody}${eol}${indent}${attrName}="${attrValue}"${trailingWs}`;
+        } else {
+          openBody = `${trimmedBody} ${attrName}="${attrValue}"${trailingWs}`;
+        }
+      }
+    }
+
+    const start = match.index;
+    const end = start + match[0].length;
+    return `${content.slice(0, start)}${openBody}${closeToken}${content.slice(end)}`;
+  }
+
+  if (!matched) {
+    throw new Error('Could not find <application> tag in AndroidManifest.xml');
+  }
+
+  return content;
+}
+
+/**
+ * Ensures required camera and photo library usage description keys exist in
+ * iOS Info.plist with the expected Korean strings.
+ *
+ * Updates existing `<string>...</string>` (or `<string/>`) values in place and
+ * inserts missing keys immediately before the closing `</dict>` of the root
+ * `<plist>` dictionary.
+ */
+export function patchIosInfoPlist(content) {
+  const eol = detectEol(content);
+  let updated = content;
+
+  const keyIndentMatch = updated.match(/\r?\n([ \t]+)<key>/);
+  const keyIndent = keyIndentMatch ? keyIndentMatch[1] : '\t';
+
+  const missingEntries = [];
+
+  for (const [key, description] of IOS_USAGE_DESCRIPTIONS) {
+    const xmlValue = escapeXml(description);
+    const existingEntryRe = new RegExp(
+      `(<key>\\s*${escapeRegExp(key)}\\s*</key>\\s*)(?:<string>[\\s\\S]*?</string>|<string\\s*/>)`,
+    );
+
+    let found = false;
+    updated = updated.replace(existingEntryRe, (_, prefix) => {
+      found = true;
+      return `${prefix}<string>${xmlValue}</string>`;
+    });
+
+    if (!found) {
+      missingEntries.push(
+        `${keyIndent}<key>${key}</key>${eol}${keyIndent}<string>${xmlValue}</string>`,
+      );
+    }
+  }
+
+  if (missingEntries.length === 0) {
+    return updated;
+  }
+
+  const insertionBlock = missingEntries.join(eol);
+
+  // Match the closing </dict> of the root plist dictionary (the one right before </plist>).
+  const rootDictCloseRe = /([ \t]*)(<\/dict>)(?=(?:\s|<!--[\s\S]*?-->)*<\/plist>)/;
+  const closeMatch = rootDictCloseRe.exec(updated);
+  if (closeMatch) {
+    const insertAt = closeMatch.index;
+    const prefix = insertAt > 0 && updated[insertAt - 1] !== '\n' ? eol : '';
+    return `${updated.slice(0, insertAt)}${prefix}${insertionBlock}${eol}${updated.slice(insertAt)}`;
+  }
+
+  // Fallback: handle an empty self-closing root <dict/> inside <plist>...</plist>.
+  const emptyRootDictRe = /([ \t]*)<dict\s*\/>(?=(?:\s|<!--[\s\S]*?-->)*<\/plist>)/;
+  const emptyMatch = emptyRootDictRe.exec(updated);
+  if (emptyMatch) {
+    const dictIndent = emptyMatch[1];
+    const start = emptyMatch.index;
+    const end = start + emptyMatch[0].length;
+    return `${updated.slice(0, start)}${dictIndent}<dict>${eol}${insertionBlock}${eol}${dictIndent}</dict>${updated.slice(end)}`;
+  }
+
+  throw new Error('Could not find root <dict> closing tag in Info.plist');
+}
+
+export function configureAndroidManifest(rootDir) {
+  const manifestPath = resolve(rootDir, ...ANDROID_MANIFEST_REL);
+  if (!existsSync(manifestPath)) {
+    console.log(
+      `[configure-native] Android project not found (${manifestPath}); skipping AndroidManifest.xml.`,
+    );
+    return { status: 'skipped', path: manifestPath };
+  }
+
+  const original = readFileSync(manifestPath, 'utf8');
+  const updated = patchAndroidManifest(original);
+
+  if (updated !== original) {
+    writeFileSync(manifestPath, updated, 'utf8');
+    console.log(
+      `[configure-native] Updated ${manifestPath} (android:allowBackup="false", android:fullBackupContent="false").`,
+    );
+    return { status: 'updated', path: manifestPath };
+  }
+
+  console.log(`[configure-native] ${manifestPath} is already up to date.`);
+  return { status: 'unchanged', path: manifestPath };
+}
+
+export function configureIosInfoPlist(rootDir) {
+  const plistPath = resolve(rootDir, ...IOS_INFO_PLIST_REL);
+  if (!existsSync(plistPath)) {
+    console.log(
+      `[configure-native] iOS project not found (${plistPath}); skipping Info.plist.`,
+    );
+    return { status: 'skipped', path: plistPath };
+  }
+
+  const original = readFileSync(plistPath, 'utf8');
+  const updated = patchIosInfoPlist(original);
+
+  if (updated !== original) {
+    writeFileSync(plistPath, updated, 'utf8');
+    console.log(
+      `[configure-native] Updated ${plistPath} (Camera & Photo Library usage descriptions).`,
+    );
+    return { status: 'updated', path: plistPath };
+  }
+
+  console.log(`[configure-native] ${plistPath} is already up to date.`);
+  return { status: 'unchanged', path: plistPath };
+}
+
+export function configureNative(rootDir) {
+  const android = configureAndroidManifest(rootDir);
+  const ios = configureIosInfoPlist(rootDir);
+  return { android, ios };
+}
+
+function parseArgs(argv) {
+  let rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--root') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        throw new Error('Missing value for --root');
+      }
+      rootDir = resolve(next);
+      i += 1;
+    } else if (arg.startsWith('--root=')) {
+      const value = arg.slice('--root='.length);
+      if (!value) {
+        throw new Error('Missing value for --root=');
+      }
+      rootDir = resolve(value);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+
+  return { rootDir };
+}
+
+const currentFile = fileURLToPath(import.meta.url);
+const entryFile = process.argv[1] ? resolve(process.argv[1]) : '';
+const isMain =
+  process.platform === 'win32'
+    ? entryFile.toLowerCase() === currentFile.toLowerCase()
+    : entryFile === currentFile;
+
+if (isMain) {
+  const { rootDir } = parseArgs(process.argv.slice(2));
+  configureNative(rootDir);
+}
