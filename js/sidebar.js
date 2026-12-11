@@ -58,6 +58,25 @@ export class SidebarDrawer {
       this.el.searchInput.focus();
     });
 
+    // Sort cycle button (updated -> created -> title)
+    this.el.sortBtn?.addEventListener('click', () => {
+      const order = ['updated', 'created', 'title'];
+      const labels = { updated: '수정순', created: '생성순', title: '제목순' };
+      const next = order[(order.indexOf(store.sortBy) + 1) % order.length];
+      store.setSortBy(next);
+      this.callbacks.onToast?.(`정렬 기준: ${labels[next]}`);
+    });
+
+    // Empty trash button
+    this.el.emptyTrashBtn?.addEventListener('click', async () => {
+      const trashCount = store.notes.filter((n) => n.trashed).length;
+      if (trashCount === 0) return;
+      if (!confirm(`휴지통의 메모 ${trashCount}개와 첨부 이미지를 모두 영구 삭제할까요?`)) return;
+      const removed = await store.emptyTrash();
+      this.refreshStorageStats();
+      this.callbacks.onToast?.(`휴지통에서 메모 ${removed}개를 영구 삭제했습니다.`);
+    });
+
     // JSON Backup export
     this.el.backupBtn.addEventListener('click', async () => {
       try {
@@ -219,8 +238,26 @@ export class SidebarDrawer {
   }
 
   render() {
+    this.renderSortButton();
     this.renderTagFilters();
+    this.renderTrashBar();
     this.renderNoteList();
+  }
+
+  renderSortButton() {
+    if (!this.el.sortBtn) return;
+    const labels = { updated: '수정순', created: '생성순', title: '제목순' };
+    this.el.sortBtn.textContent = labels[store.sortBy] || '수정순';
+  }
+
+  renderTrashBar() {
+    if (!this.el.trashBar) return;
+    const trashCount = store.notes.filter((n) => n.trashed).length;
+    const show = store.filterTag === '__trash__' && trashCount > 0;
+    this.el.trashBar.hidden = !show;
+    if (show && this.el.trashCount) {
+      this.el.trashCount.textContent = `휴지통 ${trashCount}개`;
+    }
   }
 
   refreshStorageStatsIfVisible() {

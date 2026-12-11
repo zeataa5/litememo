@@ -2,16 +2,17 @@
  * LiteMemo (라이트메모) Main Application Bootstrap
  */
 
-import { store, noteToMarkdown } from './store.js';
+import { store, noteToMarkdown, noteToPlainText } from './store.js';
 import { getStorageAdapter } from './db.js';
 import { isCapacitorNative } from './storage/index.js';
-import { bindNativeBackButton } from './nativeBridge.js';
+import { bindNativeBackButton, copyTextToClipboard, shareOrCopyText } from './nativeBridge.js';
 import { BlockEditor } from './editor.js';
 import { KeyboardToolbar } from './toolbar.js';
 import { SidebarDrawer } from './sidebar.js';
 import { ensurePersistentStorage, getBackupReminder } from './persistence.js';
 
 const THEME_KEY = 'litememo_theme';
+const FONT_SIZE_KEY = 'litememo_font_size';
 
 let toastTimer = null;
 function showToast(message, { multiline = false, duration = 2800 } = {}) {
@@ -51,6 +52,38 @@ function toggleTheme() {
   localStorage.setItem(THEME_KEY, next);
   applyTheme(next);
   showToast(next === 'dark' ? '다크 모드로 전환했습니다.' : '라이트 모드로 전환했습니다.');
+}
+
+function initFontSize() {
+  let saved = 'md';
+  try {
+    const v = localStorage.getItem(FONT_SIZE_KEY);
+    if (v === 'sm' || v === 'md' || v === 'lg') saved = v;
+  } catch {
+    /* ignore */
+  }
+  applyFontSize(saved);
+}
+
+function applyFontSize(size) {
+  const valid = size === 'sm' || size === 'lg' ? size : 'md';
+  document.documentElement.dataset.fontSize = valid;
+  document.querySelectorAll('.font-seg-btn[data-font-size]').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.fontSize === valid);
+  });
+}
+
+function setFontSize(size) {
+  const valid = size === 'sm' || size === 'lg' ? size : 'md';
+  try {
+    localStorage.setItem(FONT_SIZE_KEY, valid);
+  } catch {
+    /* ignore */
+  }
+  applyFontSize(valid);
+  window.dispatchEvent(new Event('resize'));
+  const labels = { sm: '작게', md: '보통', lg: '크게' };
+  showToast(`글자 크기: ${labels[valid]}`);
 }
 
 function updateSaveIndicator() {
@@ -107,6 +140,7 @@ function downloadMarkdown(note) {
 
 async function bootstrap() {
   initTheme();
+  initFontSize();
 
   const editor = new BlockEditor(
     {
@@ -167,7 +201,11 @@ async function bootstrap() {
       newNoteBtn: document.getElementById('sidebarNewNoteBtn'),
       searchInput: document.getElementById('searchNotesInput'),
       searchClearBtn: document.getElementById('searchClearBtn'),
+      sortBtn: document.getElementById('sortNotesBtn'),
       tagFilters: document.getElementById('tagFilterBar'),
+      trashBar: document.getElementById('sidebarTrashBar'),
+      trashCount: document.getElementById('sidebarTrashCount'),
+      emptyTrashBtn: document.getElementById('emptyTrashBtn'),
       noteList: document.getElementById('noteList'),
       storageStats: document.getElementById('storageStatsText'),
       persistStatus: document.getElementById('persistStatusText'),
@@ -217,6 +255,51 @@ async function bootstrap() {
     if (!moreMenu.contains(e.target) && e.target !== moreBtn) {
       moreMenu.hidden = true;
     }
+  });
+
+  document.getElementById('copyTextBtn').addEventListener('click', async () => {
+    moreMenu.hidden = true;
+    const note = store.getActiveNote();
+    if (!note) return;
+    const text = noteToPlainText(note);
+    if (!text) {
+      showToast('복사할 내용이 없습니다.');
+      return;
+    }
+    try {
+      await copyTextToClipboard(text);
+      showToast('메모 본문을 클립보드에 복사했습니다.');
+    } catch {
+      showToast('복사에 실패했습니다.');
+    }
+  });
+
+  document.getElementById('shareTextBtn').addEventListener('click', async () => {
+    moreMenu.hidden = true;
+    const note = store.getActiveNote();
+    if (!note) return;
+    const text = noteToPlainText(note);
+    if (!text) {
+      showToast('공유할 내용이 없습니다.');
+      return;
+    }
+    try {
+      const res = await shareOrCopyText({
+        title: (note.title || '라이트메모').trim(),
+        text,
+      });
+      if (res === 'copied') {
+        showToast('공유할 내용을 클립보드에 복사했습니다.');
+      }
+    } catch {
+      showToast('공유 중 오류가 발생했습니다.');
+    }
+  });
+
+  document.querySelectorAll('.font-seg-btn[data-font-size]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setFontSize(btn.dataset.fontSize);
+    });
   });
 
   document.getElementById('themeToggleBtn').addEventListener('click', () => {

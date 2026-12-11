@@ -35,18 +35,27 @@
         </div>
       </div>
 
-      <!-- Search -->
-      <div class="sidebar-search">
-        <svg class="search-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/>
-          <path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-        </svg>
-        <input id="searchNotesInput" type="search" placeholder="제목, 본문, #태그 검색…" autocomplete="off" />
-        <button id="searchClearBtn" type="button" class="search-clear-btn" hidden aria-label="검색어 지우기">×</button>
+      <!-- Search & Sort -->
+      <div class="sidebar-search-row">
+        <div class="sidebar-search">
+          <svg class="search-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <input id="searchNotesInput" type="search" placeholder="제목, 본문, #태그 검색…" autocomplete="off" />
+          <button id="searchClearBtn" type="button" class="search-clear-btn" hidden aria-label="검색어 지우기">×</button>
+        </div>
+        <button id="sortNotesBtn" type="button" class="sort-toggle-btn" title="정렬 기준 변경" aria-label="정렬 기준 변경">수정순</button>
       </div>
 
       <!-- Tag Filter Chips -->
       <div id="tagFilterBar" class="tag-filter-bar" role="tablist" aria-label="태그 필터"></div>
+
+      <!-- Trash Actions Bar (visible only in trash filter) -->
+      <div id="sidebarTrashBar" class="sidebar-trash-bar" hidden>
+        <span id="sidebarTrashCount" class="sidebar-trash-count">휴지통</span>
+        <button id="emptyTrashBtn" type="button" class="sidebar-empty-trash-btn">휴지통 비우기</button>
+      </div>
 
       <!-- Notes List -->
       <div id="noteList" class="note-list" role="list"></div>
@@ -109,10 +118,21 @@
               </svg>
             </button>
             <div id="moreMenuPopover" class="popover-menu" hidden>
-              <button id="manualSaveBtn" type="button" class="popover-item">지금 즉시 저장</button>
+              <button id="copyTextBtn" type="button" class="popover-item">본문 텍스트 복사</button>
+              <button id="shareTextBtn" type="button" class="popover-item">텍스트 공유</button>
               <button id="exportMdBtn" type="button" class="popover-item">Markdown (.md) 내보내기</button>
+              <div class="popover-divider"></div>
+              <button id="manualSaveBtn" type="button" class="popover-item">지금 즉시 저장</button>
               <button id="duplicateNoteBtn" type="button" class="popover-item">현재 메모 복제</button>
               <button id="themeToggleBtn" type="button" class="popover-item">다크 모드</button>
+              <div class="popover-font-row" role="group" aria-label="글자 크기">
+                <span class="popover-font-label">글자 크기</span>
+                <div class="font-seg-group">
+                  <button type="button" class="font-seg-btn" data-font-size="sm">작게</button>
+                  <button type="button" class="font-seg-btn" data-font-size="md">보통</button>
+                  <button type="button" class="font-seg-btn" data-font-size="lg">크게</button>
+                </div>
+              </div>
               <div class="popover-divider"></div>
               <button id="trashNoteBtn" type="button" class="popover-item is-danger">휴지통으로 이동</button>
             </div>

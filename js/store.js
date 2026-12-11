@@ -19,6 +19,7 @@ import {
 export const AUTOSAVE_DEBOUNCE_MS = 700;
 export const SAFETY_INTERVAL_MS = 30000;
 const MAX_HISTORY = 40;
+const SORT_KEY = 'litememo_sort_by';
 
 export function uid(prefix = 'id') {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -182,6 +183,68 @@ export function noteToMarkdown(note) {
   return lines.join('\n').trim() + '\n';
 }
 
+export function noteToPlainText(note) {
+  const lines = [];
+  const title = (note.title || '').trim();
+  if (title) {
+    lines.push(title);
+  }
+  if (note.tags && note.tags.length > 0) {
+    lines.push(note.tags.map((t) => `#${t}`).join(' '));
+  }
+  if (lines.length > 0) lines.push('');
+
+  let numCounter = 0;
+  for (const block of note.blocks || []) {
+    if (block.type === 'numbered') {
+      numCounter += 1;
+    } else {
+      numCounter = 0;
+    }
+    switch (block.type) {
+      case 'h1':
+      case 'h2':
+      case 'h3':
+        if (block.text) lines.push(`[${block.text}]`);
+        break;
+      case 'todo':
+        lines.push(`${block.checked ? '☑' : '☐'} ${block.text || ''}`);
+        break;
+      case 'bullet':
+        lines.push(`• ${block.text || ''}`);
+        break;
+      case 'numbered':
+        lines.push(`${numCounter}. ${block.text || ''}`);
+        break;
+      case 'quote':
+        lines.push(`"${block.text || ''}"`);
+        break;
+      case 'callout':
+        lines.push(`${block.emoji || '💡'} ${block.text || ''}`);
+        break;
+      case 'toggle':
+        lines.push(`▸ ${block.text || ''}`);
+        if (block.detail && block.detail.trim()) {
+          for (const sub of block.detail.split('\n')) {
+            lines.push(`  ${sub}`);
+          }
+        }
+        break;
+      case 'divider':
+        lines.push('──────────');
+        break;
+      case 'image':
+        lines.push(`[사진${block.caption ? `: ${block.caption.trim()}` : ''}]`);
+        break;
+      default:
+        lines.push(block.text || '');
+        break;
+    }
+  }
+
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 export function extractNotePreview(note) {
   if (!note || !Array.isArray(note.blocks)) return '내용 없음';
   for (const b of note.blocks) {
@@ -219,6 +282,7 @@ class LiteMemoStore {
     this.activeNoteId = null;
     this.filterTag = null; // null | '__pinned__' | '__trash__' | tagName
     this.searchQuery = '';
+    this.sortBy = this._readSortPref(); // 'updated' | 'created' | 'title'
     this.saveStatus = 'saved'; // 'saved' | 'pending' | 'saving' | 'error'
     this.lastSavedAt = Date.now();
     this.lastSaveReason = '';
@@ -260,6 +324,7 @@ class LiteMemoStore {
     }
 
     this.notes = notes;
+    this.sortNotes();
     const firstActive = this.notes.find((n) => !n.trashed) || this.notes[0];
     this.activeNoteId = firstActive ? firstActive.id : null;
     this.resetHistory();
@@ -301,9 +366,40 @@ class LiteMemoStore {
     return this.notes.find((n) => n.id === this.activeNoteId) || null;
   }
 
+  _readSortPref() {
+    try {
+      const v = localStorage.getItem(SORT_KEY);
+      return v === 'created' || v === 'title' ? v : 'updated';
+    } catch {
+      return 'updated';
+    }
+  }
+
+  setSortBy(mode) {
+    const next = mode === 'created' || mode === 'title' ? mode : 'updated';
+    if (this.sortBy === next) return;
+    this.sortBy = next;
+    try {
+      localStorage.setItem(SORT_KEY, next);
+    } catch {
+      /* ignore */
+    }
+    this.sortNotes();
+    this.emit('list-update');
+  }
+
   sortNotes() {
     this.notes.sort((a, b) => {
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      if (this.sortBy === 'created') {
+        return (b.createdAt || 0) - (a.createdAt || 0);
+      }
+      if (this.sortBy === 'title') {
+        const ta = (a.title || '제목 없음').trim();
+        const tb = (b.title || '제목 없음').trim();
+        const cmp = ta.localeCompare(tb, 'ko');
+        if (cmp !== 0) return cmp;
+      }
       return (b.updatedAt || 0) - (a.updatedAt || 0);
     });
   }
@@ -589,6 +685,36 @@ class LiteMemoStore {
     }
     this.emit('active-note-changed');
     this.emit('list-update');
+  }
+
+  async emptyTrash() {
+    const trashedNotes = this.notes.filter((n) => n.trashed);
+    if (trashedNotes.length === 0) return 0;
+
+    const trashedIds = new Set(trashedNotes.map((n) => n.id));
+    for (const note of trashedNotes) {
+      await deleteNotePermanent(note.id);
+    }
+    this.notes = this.notes.filter((n) => !trashedIds.has(n.id));
+    await cleanupOrphanImages();
+
+    if (trashedIds.has(this.activeNoteId) || !this.notes.some((n) => n.id === this.activeNoteId)) {
+      const next = this.notes.find((n) => !n.trashed);
+      if (next) {
+        this.activeNoteId = next.id;
+      } else {
+        const created = createEmptyNote();
+        this.notes.unshift(created);
+        await saveNote(created);
+        this.activeNoteId = created.id;
+      }
+      this.resetHistory();
+    }
+
+    this.filterTag = null;
+    this.emit('active-note-changed');
+    this.emit('list-update');
+    return trashedNotes.length;
   }
 
   async reloadFromDB() {
