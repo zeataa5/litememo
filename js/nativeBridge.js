@@ -203,12 +203,13 @@ export async function copyTextToClipboard(text) {
 
 /**
  * Binds Android hardware/gesture back button handling for Capacitor native apps.
- * Closes open overlays in priority order; double-tap exits cleanly.
+ * Closes open overlays in priority order; double-tap awaits `onBeforeExit` before exiting.
  *
  * @param {() => boolean} tryCloseTopOverlay - Returns true if an overlay was closed
  * @param {(msg: string) => void} onToast
+ * @param {() => Promise<void> | void} [onBeforeExit] - Optional flush hook before app exit
  */
-export function bindNativeBackButton(tryCloseTopOverlay, onToast) {
+export function bindNativeBackButton(tryCloseTopOverlay, onToast, onBeforeExit) {
   const cap = getCap();
   const App = cap?.Plugins?.App;
   if (!isCapacitorNative(cap) || typeof App?.addListener !== 'function') {
@@ -216,15 +217,36 @@ export function bindNativeBackButton(tryCloseTopOverlay, onToast) {
   }
 
   let lastBackAt = 0;
-  return App.addListener('backButton', () => {
+  let exiting = false;
+  return App.addListener('backButton', async () => {
+    if (exiting) return;
     if (tryCloseTopOverlay()) {
       lastBackAt = 0;
       return;
     }
     const now = Date.now();
     if (now - lastBackAt < 2000) {
-      if (typeof App.exitApp === 'function') {
-        App.exitApp();
+      exiting = true;
+      try {
+        if (typeof onBeforeExit === 'function') {
+          let timerId = null;
+          try {
+            await Promise.race([
+              Promise.resolve()
+                .then(() => onBeforeExit())
+                .catch((err) => {
+                  console.error('Error during onBeforeExit:', err);
+                }),
+              new Promise((resolve) => {
+                timerId = setTimeout(resolve, 2500);
+              }),
+            ]);
+          } finally {
+            if (timerId !== null) clearTimeout(timerId);
+          }
+        }
+      } finally {
+        App.exitApp?.();
       }
       return;
     }

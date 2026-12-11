@@ -149,28 +149,67 @@ function blobToDataUrl(blob) {
   });
 }
 
-export async function exportBackupJSON() {
-  const [notes, images] = await Promise.all([
+function serializeImageRecord(img, dataUrl) {
+  return {
+    id: img.id,
+    noteId: img.noteId,
+    mimeType: img.mimeType || img.blob.type || 'image/webp',
+    originalSize: img.originalSize || img.blob.size,
+    compressedSize: img.compressedSize || img.blob.size,
+    width: img.width || 0,
+    height: img.height || 0,
+    fileName: img.fileName || '',
+    createdAt: img.createdAt || Date.now(),
+    dataUrl,
+  };
+}
+
+/**
+ * Streams a full JSON backup one image at a time through `writeChunk(chunk)`
+ * so large photo libraries never hold all binary blobs + Base64 strings in RAM at once.
+ */
+export async function exportBackupStream(writeChunk) {
+  const [notes, imageMetas] = await Promise.all([
     activeAdapter.getAllNotes(),
-    activeAdapter.getAllImagesWithBlob(),
+    activeAdapter.listImageMeta(),
+  ]);
+
+  const header =
+    '{"app":"LiteMemo","version":1,"exportedAt":' +
+    JSON.stringify(new Date().toISOString()) +
+    ',"notes":' +
+    JSON.stringify(notes) +
+    ',"images":[';
+  await writeChunk(header);
+
+  let emittedImages = 0;
+  for (const meta of imageMetas) {
+    if (!meta?.id) continue;
+    const img = await activeAdapter.getImage(meta.id);
+    if (!img || !img.blob) continue;
+    const dataUrl = await blobToDataUrl(img.blob);
+    const serializedImg = serializeImageRecord(img, dataUrl);
+    await writeChunk((emittedImages > 0 ? ',' : '') + JSON.stringify(serializedImg));
+    emittedImages += 1;
+  }
+
+  await writeChunk(']}');
+  return { notesCount: notes.length, imagesCount: emittedImages };
+}
+
+export async function exportBackupJSON() {
+  const [notes, imageMetas] = await Promise.all([
+    activeAdapter.getAllNotes(),
+    activeAdapter.listImageMeta(),
   ]);
   const serializedImages = [];
 
-  for (const img of images) {
-    if (!img.blob) continue;
+  for (const meta of imageMetas) {
+    if (!meta?.id) continue;
+    const img = await activeAdapter.getImage(meta.id);
+    if (!img || !img.blob) continue;
     const dataUrl = await blobToDataUrl(img.blob);
-    serializedImages.push({
-      id: img.id,
-      noteId: img.noteId,
-      mimeType: img.mimeType || img.blob.type || 'image/webp',
-      originalSize: img.originalSize || img.blob.size,
-      compressedSize: img.compressedSize || img.blob.size,
-      width: img.width || 0,
-      height: img.height || 0,
-      fileName: img.fileName || '',
-      createdAt: img.createdAt || Date.now(),
-      dataUrl,
-    });
+    serializedImages.push(serializeImageRecord(img, dataUrl));
   }
 
   return {

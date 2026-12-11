@@ -83,7 +83,28 @@ export class IndexedDbStorageAdapter {
         }
       };
 
-      request.onsuccess = () => resolve(request.result);
+      request.onblocked = () => {
+        console.warn('IndexedDB upgrade blocked by another open tab.');
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('litememo:db-blocked'));
+        }
+      };
+
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          this._dbPromise = null;
+          this._imageMetaCache = null;
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('litememo:db-versionchange'));
+          }
+        };
+        db.onclose = () => {
+          this._dbPromise = null;
+        };
+        resolve(db);
+      };
       request.onerror = () => {
         this._dbPromise = null;
         reject(request.error);

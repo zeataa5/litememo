@@ -441,6 +441,20 @@ async function bootstrap() {
     }
   });
 
+  window.addEventListener('litememo:db-blocked', () => {
+    showToast(
+      '다른 탭에서 라이트메모가 열려 있어 저장소 업그레이드가 대기 중입니다. 다른 탭을 닫아 주세요.',
+      { multiline: true, duration: 6000 }
+    );
+  });
+
+  window.addEventListener('litememo:db-versionchange', () => {
+    showToast('새 버전이 감지되어 저장소 연결을 닫았습니다. 페이지를 새로고침해 주세요.', {
+      multiline: true,
+      duration: 6000,
+    });
+  });
+
   await store.init();
 
   // Ask the browser not to evict IndexedDB data, then show the status and,
@@ -455,35 +469,41 @@ async function bootstrap() {
   });
 
   // Native Capacitor Android backButton handler (closes overlays before exiting)
-  bindNativeBackButton(() => {
-    if (editor.isLightboxOpen()) {
-      editor.closeLightbox();
-      return true;
+  bindNativeBackButton(
+    () => {
+      if (editor.isLightboxOpen()) {
+        editor.closeLightbox();
+        return true;
+      }
+      const restoreModal = document.getElementById('restoreModal');
+      if (restoreModal && !restoreModal.hidden) {
+        sidebar.closeRestoreModal();
+        return true;
+      }
+      const templateModal = document.getElementById('templateModal');
+      if (templateModal && !templateModal.hidden) {
+        templateModal.hidden = true;
+        return true;
+      }
+      if (!moreMenu.hidden) {
+        moreMenu.hidden = true;
+        return true;
+      }
+      if (editor.hasOpenPopover()) {
+        editor.closePopovers();
+        return true;
+      }
+      if (sidebar.isOpen && window.innerWidth < 960) {
+        sidebar.close();
+        return true;
+      }
+      return false;
+    },
+    showToast,
+    async () => {
+      if (store.dirty) await store.flushSave('앱 종료 전 즉시 저장');
     }
-    const restoreModal = document.getElementById('restoreModal');
-    if (restoreModal && !restoreModal.hidden) {
-      sidebar.closeRestoreModal();
-      return true;
-    }
-    const templateModal = document.getElementById('templateModal');
-    if (templateModal && !templateModal.hidden) {
-      templateModal.hidden = true;
-      return true;
-    }
-    if (!moreMenu.hidden) {
-      moreMenu.hidden = true;
-      return true;
-    }
-    if (editor.hasOpenPopover()) {
-      editor.closePopovers();
-      return true;
-    }
-    if (sidebar.isOpen && window.innerWidth < 960) {
-      sidebar.close();
-      return true;
-    }
-    return false;
-  }, showToast);
+  );
 
   // Native Capacitor lifecycle hook: flush immediately when app goes to background
   const cap = typeof window !== 'undefined' ? window.Capacitor : null;

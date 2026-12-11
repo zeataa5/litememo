@@ -5,7 +5,7 @@
  */
 
 import { store, extractNotePreview, countChecklistStats } from './store.js';
-import { exportBackupJSON, importBackupJSON } from './db.js';
+import { exportBackupStream, importBackupJSON } from './db.js';
 import { validateBackupPayload } from './backupValidator.js';
 import { isCapacitorNative } from './storage/index.js';
 import { formatBytes } from './imageCompressor.js';
@@ -82,29 +82,47 @@ export class SidebarDrawer {
       try {
         if (store.dirty) await store.flushSave('백업 전 저장');
         this.callbacks.onToast?.('JSON 백업 파일 생성 중…');
-        const payload = await exportBackupJSON();
-        const json = JSON.stringify(payload, null, 2);
 
         const now = new Date();
         const pad = (n) => String(n).padStart(2, '0');
         const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
         const fileName = `litememo-backup-${stamp}.json`;
 
+        let result;
         const cap = typeof window !== 'undefined' ? window.Capacitor : null;
         if (isCapacitorNative(cap) && cap?.Plugins?.Filesystem && cap?.Plugins?.Share) {
-          const written = await cap.Plugins.Filesystem.writeFile({
-            path: fileName,
-            data: json,
-            directory: 'CACHE',
-            encoding: 'utf8',
+          let writtenUri = null;
+          let isFirstChunk = true;
+          result = await exportBackupStream(async (chunk) => {
+            if (isFirstChunk) {
+              isFirstChunk = false;
+              const written = await cap.Plugins.Filesystem.writeFile({
+                path: fileName,
+                data: chunk,
+                directory: 'CACHE',
+                encoding: 'utf8',
+              });
+              writtenUri = written.uri;
+            } else {
+              await cap.Plugins.Filesystem.appendFile({
+                path: fileName,
+                data: chunk,
+                directory: 'CACHE',
+                encoding: 'utf8',
+              });
+            }
           });
           await cap.Plugins.Share.share({
             title: fileName,
-            url: written.uri,
+            url: writtenUri,
             dialogTitle: '라이트메모 JSON 백업 내보내기',
           });
         } else {
-          const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+          const parts = [];
+          result = await exportBackupStream((chunk) => {
+            parts.push(chunk);
+          });
+          const blob = new Blob(parts, { type: 'application/json;charset=utf-8' });
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url;
@@ -118,7 +136,7 @@ export class SidebarDrawer {
         this.refreshPersistStatus();
 
         this.callbacks.onToast?.(
-          `백업 완료 · 메모 ${payload.notes.length}개, 이미지 ${payload.images.length}장`
+          `백업 완료 · 메모 ${result.notesCount}개, 이미지 ${result.imagesCount}장`
         );
       } catch (err) {
         console.error(err);
