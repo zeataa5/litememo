@@ -66,6 +66,82 @@ export function createEmptyNote(overrides = {}) {
   };
 }
 
+function formatKoreanShortDate(date = new Date()) {
+  const days = ['일', '월', '화', '수', '목', '금', '토'];
+  return `${date.getMonth() + 1}월 ${date.getDate()}일 (${days[date.getDay()]})`;
+}
+
+export const NOTE_TEMPLATES = [
+  {
+    id: 'blank',
+    icon: '📝',
+    name: '빈 메모',
+    desc: '깨끗한 빈 페이지로 바로 시작',
+    build: () => ({}),
+  },
+  {
+    id: 'daily-todo',
+    icon: '☑️',
+    name: '오늘 할일',
+    desc: '우선순위·루틴 체크리스트',
+    build: () => ({
+      title: `${formatKoreanShortDate()} 할일`,
+      icon: '☑️',
+      cover: 'sage-mist',
+      tags: ['할일'],
+      blocks: [
+        createBlock('h2', { text: '오늘 꼭 끝낼 일' }),
+        createBlock('todo', { checked: false, text: '' }),
+        createBlock('todo', { checked: false, text: '' }),
+        createBlock('h3', { text: '여유 있을 때' }),
+        createBlock('todo', { checked: false, text: '' }),
+        createBlock('h3', { text: '짧은 회고' }),
+        createBlock('paragraph', { text: '' }),
+      ],
+    }),
+  },
+  {
+    id: 'meeting',
+    icon: '📋',
+    name: '회의록',
+    desc: '안건·논의 내용·액션 아이템',
+    build: () => ({
+      title: `${formatKoreanShortDate()} 회의록`,
+      icon: '📋',
+      cover: 'sky-fog',
+      tags: ['업무'],
+      blocks: [
+        createBlock('callout', { emoji: '📌', text: '참석자:  / 핵심 안건: ' }),
+        createBlock('h2', { text: '주요 논의 내용' }),
+        createBlock('numbered', { text: '' }),
+        createBlock('numbered', { text: '' }),
+        createBlock('h2', { text: '액션 아이템' }),
+        createBlock('todo', { checked: false, text: '' }),
+        createBlock('todo', { checked: false, text: '' }),
+      ],
+    }),
+  },
+  {
+    id: 'idea',
+    icon: '💡',
+    name: '아이디어 노트',
+    desc: '핵심 요약·생각 정리·참고 토글',
+    build: () => ({
+      title: '',
+      icon: '💡',
+      cover: 'warm-paper',
+      tags: ['아이디어'],
+      blocks: [
+        createBlock('callout', { emoji: '💡', text: '핵심 한 줄 요약: ' }),
+        createBlock('h2', { text: '생각 정리' }),
+        createBlock('bullet', { text: '' }),
+        createBlock('bullet', { text: '' }),
+        createBlock('toggle', { text: '참고 링크 · 추가 메모', detail: '', open: true }),
+      ],
+    }),
+  },
+];
+
 function createSampleNotes() {
   const now = Date.now();
   const sample1 = {
@@ -614,6 +690,17 @@ class LiteMemoStore {
     this.emit('list-update');
     this.emit('save-status');
     return note;
+  }
+
+  async createNoteFromTemplate(templateId) {
+    const tpl = NOTE_TEMPLATES.find((t) => t.id === templateId) || NOTE_TEMPLATES[0];
+    const preset = tpl.build();
+    const filterTag =
+      this.filterTag && !this.filterTag.startsWith('__') ? this.filterTag : null;
+    const mergedTags = Array.from(
+      new Set([...(preset.tags || []), ...(filterTag ? [filterTag] : [])])
+    );
+    return this.createNote({ ...preset, tags: mergedTags });
   }
 
   async duplicateActiveNote() {

@@ -241,6 +241,10 @@ export class BlockEditor {
       }
     });
 
+    // Checklist organization actions
+    this.el.sortDoneTodosBtn?.addEventListener('click', () => this.sortCompletedTodosDown());
+    this.el.uncheckAllTodosBtn?.addEventListener('click', () => this.uncheckAllTodos());
+
     // Trash banner actions
     this.el.trashRestoreBtn.addEventListener('click', async () => {
       const note = store.getActiveNote();
@@ -389,6 +393,108 @@ export class BlockEditor {
     parts.push(`수정 ${timeStr}`);
 
     this.el.footerMeta.textContent = parts.join(' · ');
+
+    // Update checklist micro-bar visibility & progress
+    if (this.el.checklistToolsBar) {
+      const show = total > 0 && !note.trashed;
+      this.el.checklistToolsBar.hidden = !show;
+      if (show) {
+        const pct = Math.round((done / total) * 100);
+        if (this.el.checklistProgressFill) {
+          this.el.checklistProgressFill.style.width = `${pct}%`;
+        }
+        if (this.el.checklistProgressLabel) {
+          this.el.checklistProgressLabel.textContent = `${done}/${total}`;
+        }
+        if (this.el.sortDoneTodosBtn) {
+          this.el.sortDoneTodosBtn.disabled = done === 0 || done === total;
+        }
+        if (this.el.uncheckAllTodosBtn) {
+          this.el.uncheckAllTodosBtn.disabled = done === 0;
+        }
+      }
+    }
+  }
+
+  /**
+   * Moves checked todo blocks to the bottom of each contiguous todo group
+   * while preserving surrounding headings and paragraphs.
+   */
+  sortCompletedTodosDown() {
+    const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+
+    const blocks = note.blocks;
+    let changed = false;
+    let i = 0;
+    while (i < blocks.length) {
+      if (blocks[i].type !== 'todo') {
+        i++;
+        continue;
+      }
+      let j = i;
+      while (j < blocks.length && blocks[j].type === 'todo') {
+        j++;
+      }
+      const group = blocks.slice(i, j);
+      const unchecked = group.filter((b) => !b.checked);
+      const checked = group.filter((b) => b.checked);
+      const reordered = [...unchecked, ...checked];
+      for (let k = 0; k < group.length; k++) {
+        if (group[k] !== reordered[k]) {
+          changed = true;
+          break;
+        }
+      }
+      if (changed) break;
+      i = j;
+    }
+
+    if (!changed) {
+      this.callbacks.onToast?.('이미 완료 항목이 아래에 정리되어 있습니다.');
+      return;
+    }
+
+    store.pushHistory(true);
+    let idx = 0;
+    while (idx < note.blocks.length) {
+      if (note.blocks[idx].type !== 'todo') {
+        idx++;
+        continue;
+      }
+      let end = idx;
+      while (end < note.blocks.length && note.blocks[end].type === 'todo') {
+        end++;
+      }
+      const group = note.blocks.slice(idx, end);
+      const reordered = [
+        ...group.filter((b) => !b.checked),
+        ...group.filter((b) => b.checked),
+      ];
+      note.blocks.splice(idx, group.length, ...reordered);
+      idx = end;
+    }
+
+    store.scheduleAutoSave('완료 할일 정리');
+    this.renderBlocks();
+    this.renderFooterStats();
+    this.callbacks.onToast?.('완료된 할일을 아래로 정리했습니다.');
+  }
+
+  uncheckAllTodos() {
+    const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+    const checkedBlocks = note.blocks.filter((b) => b.type === 'todo' && b.checked);
+    if (checkedBlocks.length === 0) return;
+
+    store.pushHistory(true);
+    for (const b of checkedBlocks) {
+      b.checked = false;
+    }
+    store.scheduleAutoSave('할일 체크 일괄 해제');
+    this.renderBlocks();
+    this.renderFooterStats();
+    this.callbacks.onToast?.(`체크 ${checkedBlocks.length}건을 모두 해제했습니다.`);
   }
 
   renderBlocks() {

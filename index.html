@@ -26,6 +26,14 @@
           </div>
         </div>
         <div class="sidebar-header-actions">
+          <button id="sidebarTemplateBtn" type="button" class="icon-btn" title="템플릿으로 새 메모" aria-label="템플릿으로 새 메모">
+            <svg viewBox="0 0 20 20" fill="none">
+              <rect x="3.5" y="3.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/>
+              <rect x="11" y="3.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/>
+              <rect x="3.5" y="11" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/>
+              <rect x="11" y="11" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/>
+            </svg>
+          </button>
           <button id="sidebarNewNoteBtn" type="button" class="icon-btn primary-ghost" title="새 메모" aria-label="새 메모">
             <svg viewBox="0 0 20 20" fill="none"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
           </button>
@@ -118,6 +126,7 @@
               </svg>
             </button>
             <div id="moreMenuPopover" class="popover-menu" hidden>
+              <button id="openTemplateMenuBtn" type="button" class="popover-item">템플릿으로 새 메모</button>
               <button id="copyTextBtn" type="button" class="popover-item">본문 텍스트 복사</button>
               <button id="shareTextBtn" type="button" class="popover-item">텍스트 공유</button>
               <button id="exportMdBtn" type="button" class="popover-item">Markdown (.md) 내보내기</button>
@@ -184,6 +193,20 @@
               maxlength="24"
               aria-label="태그 추가"
             />
+          </div>
+
+          <!-- Checklist Tools Micro-Bar (visible only when note contains todo blocks) -->
+          <div id="checklistToolsBar" class="checklist-tools-bar" hidden>
+            <div class="checklist-progress-wrap">
+              <div class="checklist-progress-track">
+                <div id="checklistProgressFill" class="checklist-progress-fill"></div>
+              </div>
+              <span id="checklistProgressLabel" class="checklist-progress-label">0/0</span>
+            </div>
+            <div class="checklist-tools-actions">
+              <button id="sortDoneTodosBtn" type="button" class="checklist-tool-btn">완료 아래로</button>
+              <button id="uncheckAllTodosBtn" type="button" class="checklist-tool-btn">모두 해제</button>
+            </div>
           </div>
 
           <!-- Blocks -->
@@ -317,6 +340,17 @@
         <button id="restoreReplaceBtn" type="button" class="modal-btn danger">전체 덮어쓰기</button>
         <button id="restoreCancelBtn" type="button" class="modal-btn ghost">취소</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Quick Template Picker Modal -->
+  <div id="templateModal" class="modal-backdrop" hidden>
+    <div class="modal-card template-modal-card" role="dialog" aria-modal="true" aria-labelledby="templateModalTitle">
+      <div class="template-modal-head">
+        <h2 id="templateModalTitle" class="modal-title">템플릿으로 새 메모</h2>
+        <button id="templateModalCloseBtn" type="button" class="icon-btn" aria-label="닫기">×</button>
+      </div>
+      <div id="templateGrid" class="template-grid"></div>
     </div>
   </div>
 

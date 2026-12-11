@@ -2,7 +2,7 @@
  * LiteMemo (라이트메모) Main Application Bootstrap
  */
 
-import { store, noteToMarkdown, noteToPlainText } from './store.js';
+import { store, NOTE_TEMPLATES, noteToMarkdown, noteToPlainText } from './store.js';
 import { getStorageAdapter } from './db.js';
 import { isCapacitorNative } from './storage/index.js';
 import { bindNativeBackButton, copyTextToClipboard, shareOrCopyText } from './nativeBridge.js';
@@ -156,6 +156,11 @@ async function bootstrap() {
       titleInput: document.getElementById('noteTitleInput'),
       tagsList: document.getElementById('noteTagsList'),
       tagInput: document.getElementById('addTagInput'),
+      checklistToolsBar: document.getElementById('checklistToolsBar'),
+      checklistProgressFill: document.getElementById('checklistProgressFill'),
+      checklistProgressLabel: document.getElementById('checklistProgressLabel'),
+      sortDoneTodosBtn: document.getElementById('sortDoneTodosBtn'),
+      uncheckAllTodosBtn: document.getElementById('uncheckAllTodosBtn'),
       blocksList: document.getElementById('blocksList'),
       editorTail: document.getElementById('editorTail'),
       footerMeta: document.getElementById('editorFooterMeta'),
@@ -225,6 +230,51 @@ async function bootstrap() {
       },
     }
   );
+
+  // Quick Template Picker Modal
+  const templateModal = document.getElementById('templateModal');
+  const templateGrid = document.getElementById('templateGrid');
+  const openTemplateModal = () => {
+    templateGrid.replaceChildren();
+    for (const tpl of NOTE_TEMPLATES) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'template-card';
+      const iconEl = document.createElement('span');
+      iconEl.className = 'template-card-icon';
+      iconEl.textContent = tpl.icon;
+      const nameEl = document.createElement('span');
+      nameEl.className = 'template-card-name';
+      nameEl.textContent = tpl.name;
+      const descEl = document.createElement('span');
+      descEl.className = 'template-card-desc';
+      descEl.textContent = tpl.desc;
+      card.append(iconEl, nameEl, descEl);
+      card.addEventListener('click', async () => {
+        templateModal.hidden = true;
+        if (sidebar.isOpen && window.innerWidth < 960) {
+          sidebar.close();
+        }
+        await store.createNoteFromTemplate(tpl.id);
+        showToast(`'${tpl.name}' 메모를 만들었습니다.`);
+        setTimeout(() => document.getElementById('noteTitleInput')?.focus(), 60);
+      });
+      templateGrid.appendChild(card);
+    }
+    templateModal.hidden = false;
+  };
+
+  document.getElementById('sidebarTemplateBtn')?.addEventListener('click', openTemplateModal);
+  document.getElementById('openTemplateMenuBtn')?.addEventListener('click', () => {
+    moreMenu.hidden = true;
+    openTemplateModal();
+  });
+  document.getElementById('templateModalCloseBtn')?.addEventListener('click', () => {
+    templateModal.hidden = true;
+  });
+  templateModal?.addEventListener('click', (e) => {
+    if (e.target === templateModal) templateModal.hidden = true;
+  });
 
   // Header controls
   document.getElementById('openSidebarBtn').addEventListener('click', () => {
