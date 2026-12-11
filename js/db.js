@@ -8,6 +8,7 @@
 
 import { assertStorageAdapter } from './storage/adapter.js';
 import { createIndexedDbAdapter } from './storage/indexedDbAdapter.js';
+import { validateBackupPayload } from './backupValidator.js';
 
 let activeAdapter = createIndexedDbAdapter();
 
@@ -148,15 +149,6 @@ function blobToDataUrl(blob) {
   });
 }
 
-async function dataUrlToBlob(dataUrl, fallbackMime = 'image/webp') {
-  const res = await fetch(dataUrl);
-  const blob = await res.blob();
-  if (!blob.type && fallbackMime) {
-    return new Blob([blob], { type: fallbackMime });
-  }
-  return blob;
-}
-
 export async function exportBackupJSON() {
   const [notes, images] = await Promise.all([
     activeAdapter.getAllNotes(),
@@ -191,55 +183,22 @@ export async function exportBackupJSON() {
 }
 
 /**
- * Restores notes and images from parsed JSON backup.
+ * Validates, sanitizes, and restores notes and images from a parsed JSON backup.
  * mode: 'merge' (default) keeps existing notes and overwrites matching IDs,
  *       'replace' clears existing data first.
  */
 export async function importBackupJSON(payload, mode = 'merge') {
-  if (!payload || !Array.isArray(payload.notes)) {
-    throw new Error('올바른 라이트메모 백업 JSON 파일이 아닙니다.');
+  if (mode !== 'merge' && mode !== 'replace') {
+    throw new Error('지원하지 않는 복원 모드입니다.');
   }
 
-  const imagesToStore = [];
-  if (Array.isArray(payload.images)) {
-    for (const img of payload.images) {
-      if (!img.id || !img.dataUrl) continue;
-      const blob = await dataUrlToBlob(img.dataUrl, img.mimeType || 'image/webp');
-      imagesToStore.push({
-        id: img.id,
-        noteId: img.noteId || '',
-        mimeType: img.mimeType || blob.type || 'image/webp',
-        originalSize: img.originalSize || blob.size,
-        compressedSize: img.compressedSize || blob.size,
-        width: img.width || 0,
-        height: img.height || 0,
-        fileName: img.fileName || '',
-        createdAt: img.createdAt || Date.now(),
-        blob,
-      });
-    }
-  }
+  const { notes, images, skippedNotes, skippedImages } = validateBackupPayload(payload);
+  await activeAdapter.importData(notes, images, mode);
 
-  const notesToStore = [];
-  for (const note of payload.notes) {
-    if (!note || !note.id) continue;
-    notesToStore.push({
-      id: String(note.id),
-      title: typeof note.title === 'string' ? note.title : '',
-      icon: typeof note.icon === 'string' ? note.icon : '📝',
-      cover: typeof note.cover === 'string' ? note.cover : '',
-      tags: Array.isArray(note.tags) ? note.tags.map(String) : [],
-      pinned: Boolean(note.pinned),
-      trashed: Boolean(note.trashed),
-      blocks: Array.isArray(note.blocks) ? note.blocks : [],
-      createdAt: Number(note.createdAt) || Date.now(),
-      updatedAt: Number(note.updatedAt) || Date.now(),
-    });
-  }
-
-  await activeAdapter.importData(notesToStore, imagesToStore, mode);
   return {
-    notesCount: notesToStore.length,
-    imagesCount: imagesToStore.length,
+    notesCount: notes.length,
+    imagesCount: images.length,
+    skippedNotes,
+    skippedImages,
   };
 }

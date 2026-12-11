@@ -1,0 +1,311 @@
+/**
+ * Strict schema validation, sanitization, and safe base64 image decoding
+ * for LiteMemo JSON backups.
+ *
+ * Prevents untrusted/corrupted backup files from injecting arbitrary block
+ * types, oversized fields, external fetch URLs, or non-image MIME payloads.
+ */
+
+const SUPPORTED_BACKUP_VERSION = 1;
+const MAX_NOTES = 10000;
+const MAX_BLOCKS_PER_NOTE = 5000;
+const MAX_IMAGES = 5000;
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB decoded limit per image
+
+export const ALLOWED_BLOCK_TYPES = new Set([
+  'paragraph',
+  'h1',
+  'h2',
+  'h3',
+  'todo',
+  'bullet',
+  'quote',
+  'callout',
+  'divider',
+  'image',
+]);
+
+export const ALLOWED_COVERS = new Set([
+  '',
+  'warm-paper',
+  'sage-mist',
+  'sky-fog',
+  'rose-clay',
+  'slate-ink',
+]);
+
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/webp',
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+]);
+
+const ALLOWED_FORMAT_LABELS = new Set(['WebP', 'JPEG', 'PNG', 'GIF']);
+
+const DATA_URL_RE = /^data:(image\/(?:webp|jpeg|jpg|png|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function clampNonNegInt(val, max = Number.MAX_SAFE_INTEGER) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(Math.floor(n), max);
+}
+
+function sanitizeId(raw, fallbackPrefix = 'id', index = 0) {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().slice(0, 128);
+    if (trimmed) return trimmed;
+  }
+  return `${fallbackPrefix}_${Date.now().toString(36)}_${index}`;
+}
+
+function sanitizeImageBlockMeta(rawMeta) {
+  if (!isPlainObject(rawMeta)) return null;
+  const formatLabel =
+    typeof rawMeta.formatLabel === 'string' && ALLOWED_FORMAT_LABELS.has(rawMeta.formatLabel)
+      ? rawMeta.formatLabel
+      : 'WebP';
+  const originalSize = clampNonNegInt(rawMeta.originalSize);
+  const compressedSize = clampNonNegInt(rawMeta.compressedSize);
+  const savingsPercent = clampNonNegInt(rawMeta.savingsPercent, 99);
+  const width = clampNonNegInt(rawMeta.width, 20000);
+  const height = clampNonNegInt(rawMeta.height, 20000);
+  return {
+    formatLabel,
+    originalSize,
+    compressedSize,
+    savingsPercent,
+    width,
+    height,
+  };
+}
+
+export function sanitizeBlock(raw, index = 0) {
+  if (!isPlainObject(raw)) return null;
+  const id = sanitizeId(raw.id, 'blk', index);
+  const rawType = typeof raw.type === 'string' ? raw.type : 'paragraph';
+  const type = ALLOWED_BLOCK_TYPES.has(rawType) ? rawType : 'paragraph';
+
+  if (type === 'divider') {
+    return { id, type: 'divider', text: '' };
+  }
+
+  if (type === 'image') {
+    const imageId = typeof raw.imageId === 'string' ? raw.imageId.trim().slice(0, 128) : '';
+    if (!imageId) return null;
+    return {
+      id,
+      type: 'image',
+      text: '',
+      imageId,
+      caption: typeof raw.caption === 'string' ? raw.caption.slice(0, 500) : '',
+      meta: sanitizeImageBlockMeta(raw.meta),
+    };
+  }
+
+  const block = {
+    id,
+    type,
+    text: typeof raw.text === 'string' ? raw.text.slice(0, 100000) : '',
+  };
+  if (type === 'todo') {
+    block.checked = Boolean(raw.checked);
+  } else if (type === 'callout') {
+    const emoji = typeof raw.emoji === 'string' ? raw.emoji.trim().slice(0, 16) : '';
+    block.emoji = emoji || '💡';
+  }
+  return block;
+}
+
+export function sanitizeNote(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
+
+  const id = raw.id.trim().slice(0, 128);
+  const title = typeof raw.title === 'string' ? raw.title.slice(0, 500) : '';
+  const icon =
+    typeof raw.icon === 'string' && raw.icon.trim()
+      ? raw.icon.trim().slice(0, 16)
+      : '📝';
+  const cover =
+    typeof raw.cover === 'string' && ALLOWED_COVERS.has(raw.cover) ? raw.cover : '';
+
+  const tagsSet = new Set();
+  if (Array.isArray(raw.tags)) {
+    for (const t of raw.tags) {
+      if (typeof t !== 'string') continue;
+      const cleaned = t.replace(/^#+/, '').trim().slice(0, 24);
+      if (cleaned) tagsSet.add(cleaned);
+      if (tagsSet.size >= 50) break;
+    }
+  }
+
+  const blocks = [];
+  if (Array.isArray(raw.blocks)) {
+    const limit = Math.min(raw.blocks.length, MAX_BLOCKS_PER_NOTE);
+    for (let i = 0; i < limit; i++) {
+      const sanitized = sanitizeBlock(raw.blocks[i], i);
+      if (sanitized) blocks.push(sanitized);
+    }
+  }
+  if (blocks.length === 0) {
+    blocks.push({ id: sanitizeId('', 'blk', 0), type: 'paragraph', text: '' });
+  }
+
+  const now = Date.now();
+  const createdAt =
+    typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) && raw.createdAt > 0
+      ? raw.createdAt
+      : now;
+  const updatedAt =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+      ? raw.updatedAt
+      : createdAt;
+
+  return {
+    id,
+    title,
+    icon,
+    cover,
+    tags: Array.from(tagsSet),
+    pinned: Boolean(raw.pinned),
+    trashed: Boolean(raw.trashed),
+    blocks,
+    createdAt,
+    updatedAt,
+  };
+}
+
+/**
+ * Decodes a strict `data:image/(webp|jpeg|png|gif);base64,...` string directly
+ * into a Blob without invoking `fetch()`.
+ */
+export function decodeSafeImageDataUrl(dataUrl) {
+  if (typeof dataUrl !== 'string') {
+    throw new Error('이미지 데이터가 문자열이 아닙니다.');
+  }
+  const match = DATA_URL_RE.exec(dataUrl.trim());
+  if (!match) {
+    throw new Error('허용되지 않은 이미지 데이터 형식입니다.');
+  }
+
+  let mimeType = match[1].toLowerCase();
+  if (mimeType === 'image/jpg') mimeType = 'image/jpeg';
+  if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+    throw new Error('지원하지 않는 이미지 MIME 형식입니다.');
+  }
+
+  const base64 = match[2].replace(/\s+/g, '');
+  const estimatedBytes = Math.floor((base64.length * 3) / 4);
+  if (estimatedBytes > MAX_IMAGE_BYTES) {
+    throw new Error('이미지 크기가 허용 한도(15MB)를 초과합니다.');
+  }
+
+  const binary = atob(base64);
+  if (binary.length > MAX_IMAGE_BYTES) {
+    throw new Error('이미지 크기가 허용 한도(15MB)를 초과합니다.');
+  }
+
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+
+  return {
+    blob: new Blob([bytes], { type: mimeType }),
+    mimeType,
+  };
+}
+
+function sanitizeBackupImage(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
+  if (typeof raw.dataUrl !== 'string') return null;
+
+  const decoded = decodeSafeImageDataUrl(raw.dataUrl);
+  const compressedSize = decoded.blob.size;
+  const originalSize = Math.max(compressedSize, clampNonNegInt(raw.originalSize));
+  const now = Date.now();
+  const createdAt =
+    typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) && raw.createdAt > 0
+      ? raw.createdAt
+      : now;
+
+  return {
+    id: raw.id.trim().slice(0, 128),
+    noteId: typeof raw.noteId === 'string' ? raw.noteId.trim().slice(0, 128) : '',
+    mimeType: decoded.mimeType,
+    originalSize,
+    compressedSize,
+    width: clampNonNegInt(raw.width, 20000),
+    height: clampNonNegInt(raw.height, 20000),
+    fileName: typeof raw.fileName === 'string' ? raw.fileName.slice(0, 255) : '',
+    createdAt,
+    blob: decoded.blob,
+  };
+}
+
+/**
+ * Validates and sanitizes an entire parsed JSON backup payload.
+ * Throws a descriptive Korean error if the top-level structure is invalid.
+ */
+export function validateBackupPayload(payload) {
+  if (!isPlainObject(payload)) {
+    throw new Error('올바른 라이트메모 백업 JSON 파일이 아닙니다.');
+  }
+  if (payload.app !== undefined && payload.app !== 'LiteMemo') {
+    throw new Error('라이트메모 백업 파일 형식이 아닙니다.');
+  }
+  if (payload.version !== undefined && payload.version !== SUPPORTED_BACKUP_VERSION) {
+    throw new Error(`지원하지 않는 백업 파일 버전(${payload.version})입니다.`);
+  }
+  if (!Array.isArray(payload.notes)) {
+    throw new Error('백업 파일에 메모 목록(notes)이 없습니다.');
+  }
+  if (payload.notes.length > MAX_NOTES) {
+    throw new Error(`메모 개수가 허용 한도(${MAX_NOTES}개)를 초과합니다.`);
+  }
+  if (payload.images !== undefined && !Array.isArray(payload.images)) {
+    throw new Error('백업 파일의 이미지 목록(images) 형식이 올바르지 않습니다.');
+  }
+  if (Array.isArray(payload.images) && payload.images.length > MAX_IMAGES) {
+    throw new Error(`이미지 개수가 허용 한도(${MAX_IMAGES}장)를 초과합니다.`);
+  }
+
+  const notes = [];
+  let skippedNotes = 0;
+  for (const rawNote of payload.notes) {
+    const clean = sanitizeNote(rawNote);
+    if (clean) notes.push(clean);
+    else skippedNotes++;
+  }
+
+  if (payload.notes.length > 0 && notes.length === 0) {
+    throw new Error('복원할 수 있는 유효한 메모가 없습니다.');
+  }
+
+  const images = [];
+  let skippedImages = 0;
+  if (Array.isArray(payload.images)) {
+    for (const rawImg of payload.images) {
+      try {
+        const clean = sanitizeBackupImage(rawImg);
+        if (clean) images.push(clean);
+        else skippedImages++;
+      } catch {
+        skippedImages++;
+      }
+    }
+  }
+
+  return {
+    notes,
+    images,
+    skippedNotes,
+    skippedImages,
+  };
+}

@@ -10,8 +10,25 @@
 
 import { createBlock, countChecklistStats, store } from './store.js';
 import { getImageUrl, saveImageRecord, cleanupOrphanImages } from './db.js';
+import { ALLOWED_BLOCK_TYPES } from './backupValidator.js';
 import { compressImageToWebP, formatBytes } from './imageCompressor.js';
 import { uid } from './store.js';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function createCheckmarkSvg() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', 'M3.5 8.5L6.5 11.5L12.5 4.5');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '2');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.appendChild(path);
+  return svg;
+}
 
 const SLASH_ITEMS = [
   { type: 'h2', icon: 'H2', label: '소제목', desc: '섹션을 나누는 중간 제목', keywords: '소제목 제목 heading h2' },
@@ -275,13 +292,18 @@ export class BlockEditor {
     const note = store.getActiveNote();
     if (!note) return;
     const container = this.el.tagsList;
-    container.innerHTML = '';
+    container.replaceChildren();
 
     for (const tag of note.tags || []) {
       const chip = document.createElement('span');
       chip.className = 'tag-pill';
-      chip.innerHTML = `<span class="tag-hash">#</span><span class="tag-text"></span>`;
-      chip.querySelector('.tag-text').textContent = tag;
+      const hashEl = document.createElement('span');
+      hashEl.className = 'tag-hash';
+      hashEl.textContent = '#';
+      const textEl = document.createElement('span');
+      textEl.className = 'tag-text';
+      textEl.textContent = tag;
+      chip.append(hashEl, textEl);
 
       if (!note.trashed) {
         const removeBtn = document.createElement('button');
@@ -339,7 +361,7 @@ export class BlockEditor {
     }
 
     const listEl = this.el.blocksList;
-    listEl.innerHTML = '';
+    listEl.replaceChildren();
 
     note.blocks.forEach((block, index) => {
       const row = this.createBlockRow(block, index, note);
@@ -357,17 +379,20 @@ export class BlockEditor {
   }
 
   createBlockRow(block, index, note) {
+    const safeType = ALLOWED_BLOCK_TYPES.has(block.type) ? block.type : 'paragraph';
     const row = document.createElement('div');
-    row.className = `block-row block-type-${block.type}`;
+    row.className = `block-row block-type-${safeType}`;
     row.dataset.blockId = block.id;
     if (block.id === this.focusedBlockId) {
       row.classList.add('is-focused');
     }
 
-    if (block.type === 'divider') {
+    if (safeType === 'divider') {
       const hrWrap = document.createElement('div');
       hrWrap.className = 'block-divider-wrap';
-      hrWrap.innerHTML = `<hr class="block-divider-line" />`;
+      const hrLine = document.createElement('hr');
+      hrLine.className = 'block-divider-line';
+      hrWrap.appendChild(hrLine);
       if (!note.trashed) {
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
@@ -393,18 +418,19 @@ export class BlockEditor {
       checkBtn.className = `todo-checkbox ${block.checked ? 'is-checked' : ''}`;
       checkBtn.setAttribute('aria-pressed', String(Boolean(block.checked)));
       checkBtn.setAttribute('aria-label', '할일 완료 토글');
-      checkBtn.innerHTML = block.checked
-        ? `<svg viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
-        : '';
+      if (block.checked) {
+        checkBtn.appendChild(createCheckmarkSvg());
+      }
       checkBtn.addEventListener('click', () => {
         if (note.trashed) return;
         store.pushHistory(true);
         block.checked = !block.checked;
         checkBtn.classList.toggle('is-checked', block.checked);
         checkBtn.setAttribute('aria-pressed', String(block.checked));
-        checkBtn.innerHTML = block.checked
-          ? `<svg viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
-          : '';
+        checkBtn.replaceChildren();
+        if (block.checked) {
+          checkBtn.appendChild(createCheckmarkSvg());
+        }
         row.classList.toggle('is-checked', block.checked);
         store.scheduleAutoSave('할일 체크');
         this.renderFooterStats();
@@ -574,12 +600,28 @@ export class BlockEditor {
 
     const savingsBadge = document.createElement('span');
     savingsBadge.className = 'compression-badge';
+    const dotEl = document.createElement('span');
+    dotEl.className = 'badge-dot';
+    const fmtStrong = document.createElement('strong');
     if (meta.originalSize && meta.compressedSize) {
-      const pct = meta.savingsPercent ?? 0;
-      const fmt = meta.formatLabel || 'WebP';
-      savingsBadge.innerHTML = `<span class="badge-dot"></span><strong>${fmt}</strong> ${formatBytes(meta.originalSize)} → ${formatBytes(meta.compressedSize)}${pct > 0 ? ` <em>-${pct}%</em>` : ''}`;
+      const pct = Number.isFinite(Number(meta.savingsPercent)) ? Number(meta.savingsPercent) : 0;
+      const fmt = typeof meta.formatLabel === 'string' && meta.formatLabel ? meta.formatLabel : 'WebP';
+      fmtStrong.textContent = fmt;
+      savingsBadge.append(
+        dotEl,
+        fmtStrong,
+        document.createTextNode(
+          ` ${formatBytes(meta.originalSize)} → ${formatBytes(meta.compressedSize)}`
+        )
+      );
+      if (pct > 0) {
+        const pctEm = document.createElement('em');
+        pctEm.textContent = `-${pct}%`;
+        savingsBadge.append(document.createTextNode(' '), pctEm);
+      }
     } else {
-      savingsBadge.innerHTML = `<span class="badge-dot"></span><strong>WebP</strong> IndexedDB 분리 저장`;
+      fmtStrong.textContent = 'WebP';
+      savingsBadge.append(dotEl, fmtStrong, document.createTextNode(' 분리 저장'));
     }
     badgeBar.appendChild(savingsBadge);
 
@@ -1088,18 +1130,34 @@ export class BlockEditor {
 
   renderSlashMenu() {
     const menu = this.el.slashMenu;
-    menu.innerHTML = `<div class="slash-menu-header">블록 삽입</div>`;
+    menu.replaceChildren();
+    const header = document.createElement('div');
+    header.className = 'slash-menu-header';
+    header.textContent = '블록 삽입';
+    menu.appendChild(header);
+
     this.slashState.items.forEach((item, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `slash-item ${idx === this.slashState.selectedIndex ? 'is-selected' : ''}`;
-      btn.innerHTML = `
-        <span class="slash-item-icon">${item.icon}</span>
-        <span class="slash-item-body">
-          <span class="slash-item-label">${item.label}</span>
-          <span class="slash-item-desc">${item.desc}</span>
-        </span>
-      `;
+
+      const iconEl = document.createElement('span');
+      iconEl.className = 'slash-item-icon';
+      iconEl.textContent = item.icon;
+
+      const bodyEl = document.createElement('span');
+      bodyEl.className = 'slash-item-body';
+
+      const labelEl = document.createElement('span');
+      labelEl.className = 'slash-item-label';
+      labelEl.textContent = item.label;
+
+      const descEl = document.createElement('span');
+      descEl.className = 'slash-item-desc';
+      descEl.textContent = item.desc;
+
+      bodyEl.append(labelEl, descEl);
+      btn.append(iconEl, bodyEl);
       btn.addEventListener('mousedown', (e) => {
         e.preventDefault(); // preserve focus smoothly
         this.slashState.selectedIndex = idx;
@@ -1174,7 +1232,7 @@ export class BlockEditor {
       pop.hidden = true;
       return;
     }
-    pop.innerHTML = '';
+    pop.replaceChildren();
     for (const emoji of PAGE_ICONS) {
       const btn = document.createElement('button');
       btn.type = 'button';

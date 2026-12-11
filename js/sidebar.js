@@ -6,6 +6,7 @@
 
 import { store, extractNotePreview, countChecklistStats } from './store.js';
 import { exportBackupJSON, importBackupJSON } from './db.js';
+import { validateBackupPayload } from './backupValidator.js';
 import { formatBytes } from './imageCompressor.js';
 import { getPersistenceInfo, recordBackup, getLastBackupAt } from './persistence.js';
 
@@ -100,16 +101,22 @@ export class SidebarDrawer {
       try {
         const text = await file.text();
         const parsed = JSON.parse(text);
-        if (!parsed || !Array.isArray(parsed.notes)) {
-          throw new Error('올바른 라이트메모 백업 파일이 아닙니다.');
-        }
+        const validated = validateBackupPayload(parsed);
         this.pendingRestorePayload = parsed;
-        const imgCount = Array.isArray(parsed.images) ? parsed.images.length : 0;
-        this.el.restoreSummary.textContent = `메모 ${parsed.notes.length}개와 압축 이미지 ${imgCount}장이 포함된 백업 파일입니다. 복원 방식을 선택해 주세요.`;
+        const skippedParts = [];
+        if (validated.skippedNotes > 0) skippedParts.push(`메모 ${validated.skippedNotes}개`);
+        if (validated.skippedImages > 0) skippedParts.push(`이미지 ${validated.skippedImages}장`);
+        const skippedNote =
+          skippedParts.length > 0 ? ` (유효하지 않은 ${skippedParts.join(', ')} 제외)` : '';
+        this.el.restoreSummary.textContent = `메모 ${validated.notes.length}개와 압축 이미지 ${validated.images.length}장이 포함된 백업 파일입니다.${skippedNote} 복원 방식을 선택해 주세요.`;
         this.el.restoreModal.hidden = false;
       } catch (err) {
         console.error(err);
-        this.callbacks.onToast?.('JSON 파일을 읽을 수 없습니다. 올바른 백업 파일인지 확인해 주세요.');
+        const msg =
+          err instanceof SyntaxError
+            ? 'JSON 형식이 손상되었습니다. 올바른 백업 파일인지 확인해 주세요.'
+            : err?.message || 'JSON 파일을 읽을 수 없습니다.';
+        this.callbacks.onToast?.(msg);
       }
     });
 
@@ -208,7 +215,7 @@ export class SidebarDrawer {
 
   renderTagFilters() {
     const wrap = this.el.tagFilters;
-    wrap.innerHTML = '';
+    wrap.replaceChildren();
 
     const activeCount = store.notes.filter((n) => !n.trashed).length;
     const pinnedCount = store.notes.filter((n) => !n.trashed && n.pinned).length;
@@ -218,8 +225,13 @@ export class SidebarDrawer {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `filter-chip ${extraClass} ${store.filterTag === value ? 'is-active' : ''}`;
-      btn.innerHTML = `<span class="chip-label"></span><span class="chip-count">${count}</span>`;
-      btn.querySelector('.chip-label').textContent = label;
+      const labelEl = document.createElement('span');
+      labelEl.className = 'chip-label';
+      labelEl.textContent = label;
+      const countEl = document.createElement('span');
+      countEl.className = 'chip-count';
+      countEl.textContent = String(count);
+      btn.append(labelEl, countEl);
       btn.addEventListener('click', () => store.setFilterTag(value));
       wrap.appendChild(btn);
     };
@@ -241,7 +253,7 @@ export class SidebarDrawer {
 
   renderNoteList() {
     const list = this.el.noteList;
-    list.innerHTML = '';
+    list.replaceChildren();
 
     const notes = store.getFilteredNotes();
     if (notes.length === 0) {
@@ -271,10 +283,13 @@ export class SidebarDrawer {
 
       const titleWrap = document.createElement('div');
       titleWrap.className = 'note-item-title-wrap';
-      titleWrap.innerHTML = `<span class="note-item-icon"></span><span class="note-item-title"></span>`;
-      titleWrap.querySelector('.note-item-icon').textContent = note.icon || '📝';
-      titleWrap.querySelector('.note-item-title').textContent =
-        (note.title || '').trim() || '제목 없음';
+      const iconEl = document.createElement('span');
+      iconEl.className = 'note-item-icon';
+      iconEl.textContent = note.icon || '📝';
+      const titleEl = document.createElement('span');
+      titleEl.className = 'note-item-title';
+      titleEl.textContent = (note.title || '').trim() || '제목 없음';
+      titleWrap.append(iconEl, titleEl);
 
       const timeEl = document.createElement('span');
       timeEl.className = 'note-item-time';
