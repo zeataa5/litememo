@@ -31,12 +31,45 @@ function createCheckmarkSvg() {
   return svg;
 }
 
+const URL_EXTRACT_RE = /https?:\/\/[^\s<>"'`]+/gi;
+
+function extractSafeUrls(...texts) {
+  const seen = new Set();
+  const results = [];
+  for (const text of texts) {
+    if (typeof text !== 'string' || !text.includes('http')) continue;
+    const matches = text.match(URL_EXTRACT_RE);
+    if (!matches) continue;
+    for (let raw of matches) {
+      raw = raw.replace(/[),.;!?'"”’\]}]+$/g, '');
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+        const href = parsed.href;
+        if (seen.has(href)) continue;
+        seen.add(href);
+        const host = parsed.hostname.replace(/^www\./, '');
+        const path = parsed.pathname === '/' ? '' : parsed.pathname;
+        const rawLabel = `${host}${path}`;
+        const label = rawLabel.length > 36 ? `${rawLabel.slice(0, 35)}…` : rawLabel;
+        results.push({ href, label });
+        if (results.length >= 3) return results;
+      } catch {
+        /* ignore malformed URL */
+      }
+    }
+  }
+  return results;
+}
+
 const SLASH_ITEMS = [
   { type: 'h2', icon: 'H2', label: '소제목', desc: '섹션을 나누는 중간 제목', keywords: '소제목 제목 heading h2' },
   { type: 'h3', icon: 'H3', label: '작은 제목', desc: '세부 항목 제목', keywords: '작은제목 소제목 heading h3' },
   { type: 'todo', icon: '☑', label: '할일 체크박스', desc: '완료 여부를 체크하는 할일', keywords: '할일 체크박스 todo task' },
   { type: 'image', icon: '🖼', label: '사진 첨부 (WebP)', desc: '1080px 자동 압축 이미지', keywords: '사진 이미지 photo image' },
   { type: 'bullet', icon: '•', label: '글머리 목록', desc: '간단한 불릿 리스트', keywords: '목록 불릿 list bullet' },
+  { type: 'numbered', icon: '1.', label: '번호 목록', desc: '순서가 있는 숫자 리스트', keywords: '번호 숫자 순서 list numbered ol' },
+  { type: 'toggle', icon: '▸', label: '토글 목록', desc: '내용을 접고 펼치는 노션 토글', keywords: '토글 접기 펼치기 toggle collapse' },
   { type: 'quote', icon: '❝', label: '인용문', desc: '핵심 문장 강조', keywords: '인용 quote' },
   { type: 'callout', icon: '💡', label: '콜아웃', desc: '눈에 띄는 메모 박스', keywords: '콜아웃 알림 callout tip' },
   { type: 'divider', icon: '―', label: '구분선', desc: '문단을 깔끔하게 분리', keywords: '구분선 선 divider hr' },
@@ -60,6 +93,8 @@ const PLACEHOLDERS = {
   h3: '작은 제목',
   todo: '할 일을 입력하세요',
   bullet: '목록 항목',
+  numbered: '순서 항목',
+  toggle: '토글 제목을 입력하세요',
   quote: '인용할 문장을 입력하세요',
   callout: '핵심 포인트나 팁을 적어 보세요',
 };
@@ -240,7 +275,7 @@ export class BlockEditor {
     // Re-measure all textareas on orientation / viewport / container resize
     const resizeAll = () => {
       this.autoResizeTextarea(this.el.titleInput);
-      this.el.blocksList.querySelectorAll('textarea.block-input').forEach((ta) => {
+      this.el.blocksList.querySelectorAll('textarea.block-input, textarea.toggle-detail-input').forEach((ta) => {
         this.autoResizeTextarea(ta);
       });
     };
@@ -366,14 +401,20 @@ export class BlockEditor {
     const listEl = this.el.blocksList;
     listEl.replaceChildren();
 
+    let numberedIndex = 0;
     note.blocks.forEach((block, index) => {
-      const row = this.createBlockRow(block, index, note);
+      if (block.type === 'numbered') {
+        numberedIndex += 1;
+      } else {
+        numberedIndex = 0;
+      }
+      const row = this.createBlockRow(block, index, note, numberedIndex);
       listEl.appendChild(row);
     });
 
     // Auto-size all textareas after DOM insertion
     requestAnimationFrame(() => {
-      listEl.querySelectorAll('textarea.block-input').forEach((ta) => {
+      listEl.querySelectorAll('textarea.block-input, textarea.toggle-detail-input').forEach((ta) => {
         this.autoResizeTextarea(ta);
       });
     });
@@ -381,7 +422,7 @@ export class BlockEditor {
     this.callbacks.onFocusChange?.(this.getFocusedBlock());
   }
 
-  createBlockRow(block, index, note) {
+  createBlockRow(block, index, note, numberedIndex = 1) {
     const safeType = ALLOWED_BLOCK_TYPES.has(block.type) ? block.type : 'paragraph';
     const row = document.createElement('div');
     row.className = `block-row block-type-${safeType}`;
@@ -440,13 +481,44 @@ export class BlockEditor {
       });
       if (block.checked) row.classList.add('is-checked');
       row.appendChild(checkBtn);
-    } else if (block.type === 'bullet') {
+    } else if (safeType === 'bullet') {
       const dot = document.createElement('span');
       dot.className = 'bullet-marker';
       dot.setAttribute('aria-hidden', 'true');
       dot.textContent = '•';
       row.appendChild(dot);
-    } else if (block.type === 'callout') {
+    } else if (safeType === 'numbered') {
+      const numEl = document.createElement('span');
+      numEl.className = 'numbered-marker';
+      numEl.setAttribute('aria-hidden', 'true');
+      numEl.textContent = `${numberedIndex}.`;
+      row.appendChild(numEl);
+    } else if (safeType === 'toggle') {
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = `toggle-arrow-btn ${block.open ? 'is-open' : ''}`;
+      toggleBtn.setAttribute('aria-expanded', String(Boolean(block.open)));
+      toggleBtn.setAttribute('aria-label', block.open ? '토글 접기' : '토글 펼치기');
+      toggleBtn.textContent = '▸';
+      toggleBtn.addEventListener('click', () => {
+        block.open = !block.open;
+        toggleBtn.classList.toggle('is-open', block.open);
+        toggleBtn.setAttribute('aria-expanded', String(block.open));
+        toggleBtn.setAttribute('aria-label', block.open ? '토글 접기' : '토글 펼치기');
+        row.classList.toggle('is-toggle-open', block.open);
+        const detailEl = row.querySelector('.toggle-detail-wrap');
+        if (detailEl) {
+          detailEl.hidden = !block.open;
+          if (block.open) {
+            const detailTa = detailEl.querySelector('textarea');
+            if (detailTa) this.autoResizeTextarea(detailTa);
+          }
+        }
+        if (!note.trashed) store.scheduleAutoSave('토글 전환');
+      });
+      if (block.open) row.classList.add('is-toggle-open');
+      row.appendChild(toggleBtn);
+    } else if (safeType === 'callout') {
       const emojiBtn = document.createElement('button');
       emojiBtn.type = 'button';
       emojiBtn.className = 'callout-emoji-btn';
@@ -476,11 +548,32 @@ export class BlockEditor {
       this.setFocusedBlock(block.id);
     });
 
+    const contentCol = document.createElement('div');
+    contentCol.className = 'block-content-col';
+
+    const linkChipsEl = document.createElement('div');
+    linkChipsEl.className = 'block-link-chips';
+    const renderLinkChips = () => {
+      const urls = extractSafeUrls(block.text, block.type === 'toggle' ? block.detail : '');
+      linkChipsEl.replaceChildren();
+      linkChipsEl.hidden = urls.length === 0;
+      for (const { href, label } of urls) {
+        const a = document.createElement('a');
+        a.className = 'block-link-chip';
+        a.href = href;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = `↗ ${label}`;
+        linkChipsEl.appendChild(a);
+      }
+    };
+
     textarea.addEventListener('input', (e) => {
       if (note.trashed) return;
       store.pushHistory();
       block.text = textarea.value;
       this.autoResizeTextarea(textarea);
+      renderLinkChips();
 
       // Markdown shortcut conversion (only when not composing Hangul)
       if (!e.isComposing) {
@@ -573,7 +666,36 @@ export class BlockEditor {
       }
     });
 
-    row.appendChild(textarea);
+    contentCol.appendChild(textarea);
+
+    if (safeType === 'toggle') {
+      const detailWrap = document.createElement('div');
+      detailWrap.className = 'toggle-detail-wrap';
+      detailWrap.hidden = !block.open;
+
+      const detailTa = document.createElement('textarea');
+      detailTa.className = 'toggle-detail-input';
+      detailTa.rows = 1;
+      detailTa.placeholder = '토글 안의 세부 내용을 입력하세요…';
+      detailTa.value = block.detail || '';
+      detailTa.readOnly = Boolean(note.trashed);
+      detailTa.addEventListener('focus', () => this.setFocusedBlock(block.id));
+      detailTa.addEventListener('input', () => {
+        if (note.trashed) return;
+        store.pushHistory();
+        block.detail = detailTa.value;
+        this.autoResizeTextarea(detailTa);
+        renderLinkChips();
+        store.scheduleAutoSave('토글 내용 수정');
+        this.renderFooterStats();
+      });
+      detailWrap.appendChild(detailTa);
+      contentCol.appendChild(detailWrap);
+    }
+
+    renderLinkChips();
+    contentCol.appendChild(linkChipsEl);
+    row.appendChild(contentCol);
     return row;
   }
 
@@ -720,9 +842,23 @@ export class BlockEditor {
       { prefix: '[ ] ', type: 'todo' },
       { prefix: '- ', type: 'bullet' },
       { prefix: '* ', type: 'bullet' },
+      { prefix: '>> ', type: 'toggle' },
       { prefix: '> ', type: 'quote' },
       { prefix: '! ', type: 'callout' },
     ];
+
+    // Numbered list shortcut: `1. ` (or any digits + `. `)
+    const numMatch = val.match(/^(\d+\.\s)/);
+    if (numMatch) {
+      store.pushHistory(true);
+      block.type = 'numbered';
+      block.text = val.slice(numMatch[1].length);
+      this.closeSlashMenu();
+      store.scheduleAutoSave('번호 목록 변환');
+      this.renderBlocks();
+      this.focusBlock(block.id, 0);
+      return true;
+    }
 
     for (const rule of rules) {
       if (val.startsWith(rule.prefix)) {
@@ -731,6 +867,10 @@ export class BlockEditor {
         block.text = val.slice(rule.prefix.length);
         if (rule.type === 'todo') block.checked = false;
         if (rule.type === 'callout') block.emoji = '💡';
+        if (rule.type === 'toggle') {
+          block.detail = '';
+          block.open = true;
+        }
         this.closeSlashMenu();
         store.scheduleAutoSave('블록 변환');
         this.renderBlocks();
@@ -769,9 +909,12 @@ export class BlockEditor {
     const before = block.text.slice(0, pos);
     const after = block.text.slice(textarea.selectionEnd);
 
-    // Empty todo/bullet/quote -> convert back to paragraph on Enter (like Notion)
+    // Empty todo/bullet/numbered/quote -> convert back to paragraph on Enter (like Notion)
     if (
-      (block.type === 'todo' || block.type === 'bullet' || block.type === 'quote') &&
+      (block.type === 'todo' ||
+        block.type === 'bullet' ||
+        block.type === 'numbered' ||
+        block.type === 'quote') &&
       block.text.trim() === ''
     ) {
       store.pushHistory(true);
@@ -786,9 +929,11 @@ export class BlockEditor {
     store.pushHistory(true);
     block.text = before;
 
-    // Continue todo or bullet automatically; headings/quote/callout drop to paragraph
+    // Continue todo, bullet, or numbered automatically; headings/quote/callout/toggle drop to paragraph
     const nextType =
-      block.type === 'todo' || block.type === 'bullet' ? block.type : 'paragraph';
+      block.type === 'todo' || block.type === 'bullet' || block.type === 'numbered'
+        ? block.type
+        : 'paragraph';
     const nextBlock = createBlock(nextType, { text: after });
     note.blocks.splice(idx + 1, 0, nextBlock);
 
@@ -806,9 +951,14 @@ export class BlockEditor {
     if (block.type !== 'paragraph') {
       e.preventDefault();
       store.pushHistory(true);
+      if (block.type === 'toggle' && block.detail) {
+        block.text = block.text ? `${block.text}\n${block.detail}` : block.detail;
+      }
       block.type = 'paragraph';
       delete block.checked;
       delete block.emoji;
+      delete block.detail;
+      delete block.open;
       store.scheduleAutoSave('문단 전환');
       this.renderBlocks();
       this.focusBlock(block.id, 0);
@@ -931,6 +1081,8 @@ export class BlockEditor {
         cur.type = 'paragraph';
         delete cur.checked;
         delete cur.emoji;
+        delete cur.detail;
+        delete cur.open;
         store.scheduleAutoSave('문단 전환');
         this.renderBlocks();
         this.focusBlock(cur.id, (cur.text || '').length);
@@ -940,6 +1092,10 @@ export class BlockEditor {
         cur.type = type;
         if (type === 'todo') cur.checked = false;
         if (type === 'callout') cur.emoji = '💡';
+        if (type === 'toggle') {
+          cur.detail = '';
+          cur.open = true;
+        }
         store.scheduleAutoSave('블록 전환');
         this.renderBlocks();
         this.focusBlock(cur.id, 0);
@@ -1214,6 +1370,10 @@ export class BlockEditor {
     block.text = '';
     if (item.type === 'todo') block.checked = false;
     if (item.type === 'callout') block.emoji = '💡';
+    if (item.type === 'toggle') {
+      block.detail = '';
+      block.open = true;
+    }
     store.scheduleAutoSave('블록 변경');
     this.renderBlocks();
     this.focusBlock(block.id, 0);

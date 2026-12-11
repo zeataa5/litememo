@@ -19,6 +19,8 @@ export const ALLOWED_BLOCK_TYPES = new Set([
   'h3',
   'todo',
   'bullet',
+  'numbered',
+  'toggle',
   'quote',
   'callout',
   'divider',
@@ -117,6 +119,9 @@ export function sanitizeBlock(raw, index = 0) {
   } else if (type === 'callout') {
     const emoji = typeof raw.emoji === 'string' ? raw.emoji.trim().slice(0, 16) : '';
     block.emoji = emoji || '💡';
+  } else if (type === 'toggle') {
+    block.detail = typeof raw.detail === 'string' ? raw.detail.slice(0, 100000) : '';
+    block.open = Boolean(raw.open);
   }
   return block;
 }

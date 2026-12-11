@@ -62,6 +62,8 @@ export class KeyboardToolbar {
         case 'todo':
         case 'heading':
         case 'bullet':
+        case 'numbered':
+        case 'toggle':
         case 'quote':
         case 'callout':
         case 'divider':
@@ -130,7 +132,7 @@ export class KeyboardToolbar {
       let isActive = false;
       if (action === 'heading') {
         isActive = activeType === 'h1' || activeType === 'h2' || activeType === 'h3';
-      } else if (['todo', 'bullet', 'quote', 'callout'].includes(action)) {
+      } else if (['todo', 'bullet', 'numbered', 'toggle', 'quote', 'callout'].includes(action)) {
         isActive = activeType === action;
       }
       btn.classList.toggle('is-active', isActive);

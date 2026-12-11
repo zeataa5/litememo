@@ -38,6 +38,9 @@ export function createBlock(type = 'paragraph', extra = {}) {
     base.checked = false;
   } else if (type === 'callout') {
     base.emoji = extra.emoji || '💡';
+  } else if (type === 'toggle') {
+    base.detail = '';
+    base.open = true;
   } else if (type === 'image') {
     base.imageId = '';
     base.caption = '';
@@ -143,7 +146,13 @@ export function noteToMarkdown(note) {
   }
   lines.push('');
 
+  let numCounter = 0;
   for (const block of note.blocks || []) {
+    if (block.type === 'numbered') {
+      numCounter += 1;
+    } else {
+      numCounter = 0;
+    }
     switch (block.type) {
       case 'h1':
         lines.push(`# ${block.text}`);
@@ -159,6 +168,12 @@ export function noteToMarkdown(note) {
         break;
       case 'bullet':
         lines.push(`- ${block.text}`);
+        break;
+      case 'numbered':
+        lines.push(`${numCounter}. ${block.text}`);
+        break;
+      case 'toggle':
+        lines.push(`<details>\n<summary>${block.text || '토글'}</summary>\n\n${block.detail || ''}\n</details>`);
         break;
       case 'quote':
         lines.push(`> ${block.text}`);
@@ -271,6 +286,9 @@ export function countChecklistStats(note) {
       chars += (b.caption || '').length;
     } else if (typeof b.text === 'string') {
       chars += b.text.length;
+      if (b.type === 'toggle' && typeof b.detail === 'string') {
+        chars += b.detail.length;
+      }
     }
   }
   return { total, done, chars, images };
@@ -440,6 +458,7 @@ class LiteMemoStore {
       const inBlocks = (note.blocks || []).some(
         (b) =>
           (b.text && b.text.toLowerCase().includes(q)) ||
+          (b.detail && b.detail.toLowerCase().includes(q)) ||
           (b.caption && b.caption.toLowerCase().includes(q))
       );
       return inTitle || inTags || inBlocks;
