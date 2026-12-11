@@ -27,6 +27,7 @@ export class SidebarDrawer {
     this.el = elements;
     this.callbacks = callbacks;
     this.isOpen = false;
+    this._statsDirty = true;
     this.pendingRestorePayload = null;
     this.bindEvents();
   }
@@ -134,6 +135,7 @@ export class SidebarDrawer {
       const result = await importBackupJSON(payload, mode);
       await store.reloadFromDB();
       this.render();
+      this.refreshStorageStats();
       this.callbacks.onToast?.(
         `복원 완료 (${mode === 'replace' ? '덮어쓰기' : '병합'}) · 메모 ${result.notesCount}개, 이미지 ${result.imagesCount}장`
       );
@@ -161,10 +163,21 @@ export class SidebarDrawer {
     }, 220);
   }
 
+  isVisible() {
+    if (window.innerWidth >= 960) {
+      const shell = document.querySelector('.app-shell');
+      return !shell?.classList.contains('is-desktop-collapsed');
+    }
+    return this.isOpen;
+  }
+
   toggle() {
     if (window.innerWidth >= 960) {
       const shell = document.querySelector('.app-shell');
-      shell?.classList.toggle('is-desktop-collapsed');
+      const collapsed = shell?.classList.toggle('is-desktop-collapsed');
+      if (!collapsed && this._statsDirty) {
+        this.refreshStorageStats();
+      }
       return;
     }
     if (this.isOpen) this.close();
@@ -183,6 +196,13 @@ export class SidebarDrawer {
   render() {
     this.renderTagFilters();
     this.renderNoteList();
+  }
+
+  refreshStorageStatsIfVisible() {
+    if (!this.isVisible()) {
+      this._statsDirty = true;
+      return;
+    }
     this.refreshStorageStats();
   }
 
@@ -308,6 +328,7 @@ export class SidebarDrawer {
   }
 
   async refreshStorageStats() {
+    this._statsDirty = false;
     try {
       const stats = await store.getStats();
       const savedText =

@@ -1,14 +1,20 @@
 /**
  * IndexedDB StorageAdapter implementation for web / PWA builds.
- * Separates structured note documents (`notes`) from binary WebP image blobs (`images`).
+ *
+ * Stores:
+ * - `notes`: structured note documents
+ * - `images`: binary WebP image blobs + metadata
+ * - `image_meta` (v2): lightweight image metadata without blobs, enabling
+ *   zero-blob stats calculation and orphan cleanup
  */
 
 import { sortNoteRecords, toImageMeta } from './adapter.js';
 
 const DB_NAME = 'LiteMemoDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NOTES = 'notes';
 const STORE_IMAGES = 'images';
+const STORE_IMAGE_META = 'image_meta';
 
 function txRequest(req) {
   return new Promise((resolve, reject) => {
@@ -33,6 +39,8 @@ export class IndexedDbStorageAdapter {
     this.dbVersion = options.dbVersion || DB_VERSION;
     this._dbPromise = null;
     this._urlCache = new Map();
+    /** @type {Map<string, import('./adapter.js').ImageMeta> | null} */
+    this._imageMetaCache = null;
   }
 
   openDB() {
@@ -43,6 +51,7 @@ export class IndexedDbStorageAdapter {
 
       request.onupgradeneeded = (event) => {
         const db = event.target.result;
+        const tx = event.target.transaction;
 
         if (!db.objectStoreNames.contains(STORE_NOTES)) {
           const noteStore = db.createObjectStore(STORE_NOTES, { keyPath: 'id' });
@@ -54,6 +63,23 @@ export class IndexedDbStorageAdapter {
           const imageStore = db.createObjectStore(STORE_IMAGES, { keyPath: 'id' });
           imageStore.createIndex('noteId', 'noteId', { unique: false });
           imageStore.createIndex('createdAt', 'createdAt', { unique: false });
+        }
+
+        if (!db.objectStoreNames.contains(STORE_IMAGE_META)) {
+          const metaStore = db.createObjectStore(STORE_IMAGE_META, { keyPath: 'id' });
+          metaStore.createIndex('noteId', 'noteId', { unique: false });
+
+          // Backfill metadata from existing v1 `images` store without altering blobs
+          if (tx && db.objectStoreNames.contains(STORE_IMAGES)) {
+            const imgStore = tx.objectStore(STORE_IMAGES);
+            const cursorReq = imgStore.openCursor();
+            cursorReq.onsuccess = (e) => {
+              const cursor = e.target.result;
+              if (!cursor) return;
+              metaStore.put(toImageMeta(cursor.value));
+              cursor.continue();
+            };
+          }
         }
       };
 
@@ -69,6 +95,21 @@ export class IndexedDbStorageAdapter {
 
   async init() {
     await this.openDB();
+  }
+
+  _revokeCachedUrl(imageId) {
+    const existing = this._urlCache.get(imageId);
+    if (existing) {
+      URL.revokeObjectURL(existing);
+      this._urlCache.delete(imageId);
+    }
+  }
+
+  _clearCachedUrls() {
+    for (const url of this._urlCache.values()) {
+      URL.revokeObjectURL(url);
+    }
+    this._urlCache.clear();
   }
 
   /* ==================== NOTES ==================== */
@@ -94,45 +135,39 @@ export class IndexedDbStorageAdapter {
     return note;
   }
 
-  _revokeCachedUrl(imageId) {
-    const existing = this._urlCache.get(imageId);
-    if (existing) {
-      URL.revokeObjectURL(existing);
-      this._urlCache.delete(imageId);
-    }
-  }
-
-  _clearCachedUrls() {
-    for (const url of this._urlCache.values()) {
-      URL.revokeObjectURL(url);
-    }
-    this._urlCache.clear();
-  }
-
   async deleteNotePermanent(noteId) {
     const db = await this.openDB();
-    const tx = db.transaction([STORE_NOTES, STORE_IMAGES], 'readwrite');
+    const tx = db.transaction([STORE_NOTES, STORE_IMAGES, STORE_IMAGE_META], 'readwrite');
     tx.objectStore(STORE_NOTES).delete(noteId);
 
     const imgStore = tx.objectStore(STORE_IMAGES);
-    const idx = imgStore.index('noteId');
-    const keys = await txRequest(idx.getAllKeys(noteId));
+    const metaStore = tx.objectStore(STORE_IMAGE_META);
+    const keys = await txRequest(imgStore.index('noteId').getAllKeys(noteId));
     for (const key of keys) {
       imgStore.delete(key);
+      metaStore.delete(key);
     }
     await txComplete(tx);
+
     for (const key of keys) {
       this._revokeCachedUrl(key);
+      this._imageMetaCache?.delete(key);
     }
   }
 
   /* ==================== IMAGES ==================== */
 
   async saveImage(record) {
+    const meta = toImageMeta(record);
     const db = await this.openDB();
-    const tx = db.transaction(STORE_IMAGES, 'readwrite');
+    const tx = db.transaction([STORE_IMAGES, STORE_IMAGE_META], 'readwrite');
     tx.objectStore(STORE_IMAGES).put(record);
+    tx.objectStore(STORE_IMAGE_META).put(meta);
     await txComplete(tx);
+
+    if (this._imageMetaCache) {
+      this._imageMetaCache.set(meta.id, meta);
+    }
     if (record.blob) {
       this._revokeCachedUrl(record.id);
       this._urlCache.set(record.id, URL.createObjectURL(record.blob));
@@ -160,31 +195,50 @@ export class IndexedDbStorageAdapter {
 
   async deleteImage(imageId) {
     const db = await this.openDB();
-    const tx = db.transaction(STORE_IMAGES, 'readwrite');
+    const tx = db.transaction([STORE_IMAGES, STORE_IMAGE_META], 'readwrite');
     tx.objectStore(STORE_IMAGES).delete(imageId);
+    tx.objectStore(STORE_IMAGE_META).delete(imageId);
     await txComplete(tx);
+
     this._revokeCachedUrl(imageId);
+    this._imageMetaCache?.delete(imageId);
   }
 
   async deleteImages(imageIds) {
     if (!imageIds || imageIds.length === 0) return;
     const db = await this.openDB();
-    const tx = db.transaction(STORE_IMAGES, 'readwrite');
-    const store = tx.objectStore(STORE_IMAGES);
+    const tx = db.transaction([STORE_IMAGES, STORE_IMAGE_META], 'readwrite');
+    const imgStore = tx.objectStore(STORE_IMAGES);
+    const metaStore = tx.objectStore(STORE_IMAGE_META);
     for (const id of imageIds) {
-      store.delete(id);
+      imgStore.delete(id);
+      metaStore.delete(id);
     }
     await txComplete(tx);
+
     for (const id of imageIds) {
       this._revokeCachedUrl(id);
+      this._imageMetaCache?.delete(id);
     }
   }
 
+  /**
+   * Returns lightweight metadata for all stored images without reading binary Blobs.
+   */
   async listImageMeta() {
-    const images = await this.getAllImagesWithBlob();
-    return images.map(toImageMeta);
+    if (this._imageMetaCache) {
+      return Array.from(this._imageMetaCache.values());
+    }
+    const db = await this.openDB();
+    const tx = db.transaction(STORE_IMAGE_META, 'readonly');
+    const metas = await txRequest(tx.objectStore(STORE_IMAGE_META).getAll());
+    this._imageMetaCache = new Map(metas.map((m) => [m.id, m]));
+    return metas;
   }
 
+  /**
+   * Loads full image records including binary Blobs (used only for full backup export).
+   */
   async getAllImagesWithBlob() {
     const db = await this.openDB();
     const tx = db.transaction(STORE_IMAGES, 'readonly');
@@ -193,13 +247,15 @@ export class IndexedDbStorageAdapter {
 
   async importData(notes, images, mode = 'merge') {
     const db = await this.openDB();
-    const tx = db.transaction([STORE_NOTES, STORE_IMAGES], 'readwrite');
+    const tx = db.transaction([STORE_NOTES, STORE_IMAGES, STORE_IMAGE_META], 'readwrite');
     const noteStore = tx.objectStore(STORE_NOTES);
     const imageStore = tx.objectStore(STORE_IMAGES);
+    const metaStore = tx.objectStore(STORE_IMAGE_META);
 
     if (mode === 'replace') {
       noteStore.clear();
       imageStore.clear();
+      metaStore.clear();
     }
 
     for (const note of notes) {
@@ -207,14 +263,18 @@ export class IndexedDbStorageAdapter {
     }
     for (const img of images) {
       imageStore.put(img);
+      metaStore.put(toImageMeta(img));
     }
 
     await txComplete(tx);
+
     if (mode === 'replace') {
       this._clearCachedUrls();
+      this._imageMetaCache = new Map(images.map((img) => [img.id, toImageMeta(img)]));
     } else {
       for (const img of images) {
         this._revokeCachedUrl(img.id);
+        this._imageMetaCache?.set(img.id, toImageMeta(img));
       }
     }
   }

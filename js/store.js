@@ -656,7 +656,7 @@ class LiteMemoStore {
   }
 
   async getStats() {
-    return getStorageStats();
+    return getStorageStats(this.notes);
   }
 }
 

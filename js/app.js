@@ -286,6 +286,9 @@ async function bootstrap() {
       updateHeaderPinButton();
       updateSaveIndicator();
       toolbar.updateActiveState(editor.getFocusedBlock());
+      if (event === 'init' || event === 'active-note-changed') {
+        sidebar.refreshStorageStatsIfVisible();
+      }
     } else if (event === 'meta-update') {
       editor.renderMetaOnly();
       sidebar.render();
@@ -296,7 +299,7 @@ async function bootstrap() {
       updateSaveIndicator();
       toolbar.updateActiveState(editor.getFocusedBlock());
       if (store.saveStatus === 'saved') {
-        sidebar.refreshStorageStats();
+        sidebar.refreshStorageStatsIfVisible();
       }
     }
   });
