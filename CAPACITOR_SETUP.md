@@ -3,7 +3,7 @@
 라이트메모는 **GitHub Pages(웹 PWA)**와 **Capacitor 네이티브 앱(Android / iOS)**을 같은 코드베이스로 지원합니다.
 
 - **웹 / PWA 실행 시:** `IndexedDbStorageAdapter` 자동 선택 (`notes`, `images`, `image_meta`)
-- **Capacitor 네이티브 실행 시:** `CapacitorStorageAdapter` 자동 선택 (`@capacitor-community/sqlite` + `@capacitor/filesystem` `DATA` 디렉터리)
+- **Capacitor 네이티브 실행 시:** `CapacitorStorageAdapter` 자동 선택 (`@capacitor-community/sqlite` + `@capacitor/filesystem` — Android `DATA`, iOS `LIBRARY_NO_CLOUD`)
 
 ---
 
@@ -60,13 +60,14 @@ npm run cap:open:ios
   - `NSPhotoLibraryUsageDescription`: `"앨범에서 사진을 선택해 메모에 첨부하기 위해 사진 보관함 접근 권한이 필요합니다."`
   - `NSPhotoLibraryAddUsageDescription`: `"압축 보관된 메모 이미지를 기기 앨범에 저장하기 위해 사진 추가 권한이 필요합니다."`
 
-### 3. iOS SQLite 경로 및 iCloud 백업 정책 (`capacitor.config.json`)
+### 3. iOS SQLite 경로 및 iCloud 백업 정책 (`capacitor.config.json` & `capacitorAdapter.js`)
 
-- **기본 설정 (`Library/CapacitorDatabase` — iCloud 백업 포함):**
-  - `capacitor.config.json`의 `plugins.CapacitorSQLite.iosDatabaseLocation`은 `"Library/CapacitorDatabase"`로 설정되어 있습니다.
-  - 이 경로는 iCloud 백업 대상에 포함되며, 첨부 이미지를 저장하는 `@capacitor/filesystem`의 `Directory.DATA`(iOS `Documents/`) 역시 iCloud 백업 대상이므로 **메모 DB와 첨부 이미지의 백업 정책이 일관되게 유지**됩니다.
-- **iCloud 백업에서 제외하려는 경우:**
-  - SQLite DB 위치를 `Library/Caches` 등 비백업 경로로 바꾸거나 네이티브에서 `NSURLIsExcludedFromBackupKey`를 적용해야 하며, 첨부 이미지도 `@capacitor/filesystem`의 `Directory.LibraryNoCloud`(`'LIBRARY_NO_CLOUD'`)로 함께 맞춰 DB와 이미지의 백업 상태가 어긋나지 않도록 관리해야 합니다.
+- **기본 정책 (Android · iOS 모두 OS 클라우드 자동 백업 비활성화 — DB·사진 일관성 유지):**
+  - `@capacitor-community/sqlite` 6.0.2는 `iosDatabaseLocation: "Library/CapacitorDatabase"` 생성 시(`UtilsFile.swift` `createDatabaseLocation`) **`isExcludedFromBackup = true`를 설정해 iCloud 백업에서 제외**합니다.
+  - 만약 첨부 이미지를 iCloud 백업 대상인 `Directory.DATA`(iOS `Documents/`)에 두면 iCloud 복원 시 **사진만 복원되고 메모 DB는 없는 불일치**가 생깁니다. 이를 방지하기 위해 `CapacitorStorageAdapter`는 iOS에서 이미지를 **`Directory.LibraryNoCloud` (`LIBRARY_NO_CLOUD`)**에 저장하여 DB와 사진 모두 iCloud 자동 백업에서 일관되게 제외합니다.
+  - 따라서 **Android와 iOS 모두 OS 자동 클라우드 백업은 꺼져 있으며**(SQLite WAL 파일 손상 및 Android 25MB 제한 방지), 기기 교체·분실 대비 백업은 앱 내 사이드바의 **JSON 백업(스트리밍)**으로 iCloud Drive·Google Drive·파일 앱에 저장하는 방식을 권장합니다.
+- **참고 (iOS에서 iCloud 자동 백업을 직접 켜려는 경우):**
+  - SQLite DB(`iosDatabaseLocation`)와 이미지 저장 디렉터리(`imageDirectory`)를 **둘 다** iCloud 백업 포함 경로(`Documents` / `Directory.DATA`)로 맞추어야 메모와 사진이 함께 백업·복원됩니다. 단, 실시간 쓰기 중인 SQLite DB를 OS 파일 백업에 맡기면 백업 시점에 따라 손상 위험이 있으며 iCloud 저장 용량을 차지합니다.
 
 ## 네이티브에서 자동으로 활성화되는 동작
 

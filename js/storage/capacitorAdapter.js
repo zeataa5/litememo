@@ -5,7 +5,13 @@
  * - `@capacitor-community/sqlite` (`Capacitor.Plugins.CapacitorSQLite`) for
  *   structured `notes` and lightweight `image_meta` tables
  * - `@capacitor/filesystem` (`Capacitor.Plugins.Filesystem`) for binary WebP
- *   image files stored in the app's private `DATA` directory
+ *   image files stored in:
+ *   - iOS: `LIBRARY_NO_CLOUD` (`Library/NoCloud/litememo_images/`), matching
+ *     `@capacitor-community/sqlite` 6.0.2 (`Library/CapacitorDatabase`, which
+ *     sets `isExcludedFromBackup = true`) so iCloud restore never restores
+ *     orphaned photos without notes
+ *   - Android: `DATA` (`litememo_images/`), excluded alongside SQLite via
+ *     `android:allowBackup="false"` and `data_extraction_rules.xml`
  *
  * Because binary images live as files on disk and render through
  * `Capacitor.convertFileSrc(uri)`, rendering and stats queries never load
@@ -17,6 +23,7 @@ import { sortNoteRecords, toImageMeta } from './adapter.js';
 const DEFAULT_DB_NAME = 'litememo';
 const IMAGE_DIR = 'litememo_images';
 const DIRECTORY_DATA = 'DATA';
+const DIRECTORY_LIBRARY_NO_CLOUD = 'LIBRARY_NO_CLOUD';
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS notes (
@@ -179,6 +186,11 @@ export class CapacitorStorageAdapter {
     this._cap = options.capacitor || (typeof window !== 'undefined' ? window.Capacitor : null);
     this._sqlite = options.sqlite || this._cap?.Plugins?.CapacitorSQLite || null;
     this._fs = options.filesystem || this._cap?.Plugins?.Filesystem || null;
+    const platform =
+      typeof this._cap?.getPlatform === 'function' ? this._cap.getPlatform() : '';
+    this.imageDirectory =
+      options.imageDirectory ||
+      (platform === 'ios' ? DIRECTORY_LIBRARY_NO_CLOUD : DIRECTORY_DATA);
     this._initPromise = null;
     /** @type {Map<string, { meta: import('./adapter.js').ImageMeta, filePath: string }> | null} */
     this._imageEntryCache = null;
@@ -210,7 +222,7 @@ export class CapacitorStorageAdapter {
     try {
       await this._fs.mkdir({
         path: IMAGE_DIR,
-        directory: DIRECTORY_DATA,
+        directory: this.imageDirectory,
         recursive: true,
       });
     } catch {
@@ -269,7 +281,7 @@ export class CapacitorStorageAdapter {
     try {
       await this._fs.deleteFile({
         path: filePath,
-        directory: DIRECTORY_DATA,
+        directory: this.imageDirectory,
       });
     } catch {
       /* ignore missing file */
@@ -360,7 +372,7 @@ export class CapacitorStorageAdapter {
     const writeRes = await this._fs.writeFile({
       path: filePath,
       data: base64,
-      directory: DIRECTORY_DATA,
+      directory: this.imageDirectory,
       recursive: true,
     });
 
@@ -402,7 +414,7 @@ export class CapacitorStorageAdapter {
     try {
       const readRes = await this._fs.readFile({
         path: entry.filePath,
-        directory: DIRECTORY_DATA,
+        directory: this.imageDirectory,
       });
       const blob = base64ToBlob(readRes?.data || '', entry.meta.mimeType);
       return { ...entry.meta, blob };
@@ -424,7 +436,7 @@ export class CapacitorStorageAdapter {
     try {
       const uriRes = await this._fs.getUri({
         path: entry.filePath,
-        directory: DIRECTORY_DATA,
+        directory: this.imageDirectory,
       });
       const src = this._convertUriToSrc(uriRes?.uri);
       if (src) this._urlCache.set(id, src);
@@ -479,7 +491,7 @@ export class CapacitorStorageAdapter {
       try {
         const readRes = await this._fs.readFile({
           path: entry.filePath,
-          directory: DIRECTORY_DATA,
+          directory: this.imageDirectory,
         });
         const blob = base64ToBlob(readRes?.data || '', entry.meta.mimeType);
         results.push({ ...entry.meta, blob });
@@ -506,7 +518,7 @@ export class CapacitorStorageAdapter {
       const writeRes = await this._fs.writeFile({
         path: filePath,
         data: base64,
-        directory: DIRECTORY_DATA,
+        directory: this.imageDirectory,
         recursive: true,
       });
       writtenEntries.push({ meta, filePath, uri: writeRes?.uri || '' });

@@ -115,12 +115,19 @@ export function getBackupReminder({ persisted, hasContent }) {
   const stale = now - reference >= BACKUP_STALE_DAYS * DAY_MS;
 
   let message = null;
+  const native = isCapacitorNative();
   if (persisted === false) {
     message = '이 브라우저는 저장 공간이 부족하면 메모를 지울 수 있어요. 사이드바에서 JSON 백업을 해 두세요.';
   } else if (stale) {
-    message = lastBackup
-      ? `마지막 백업 후 ${Math.floor((now - lastBackup) / DAY_MS)}일이 지났어요. JSON 백업을 권장합니다.`
-      : '아직 백업한 적이 없어요. 사이드바에서 JSON 백업을 해 두면 안전합니다.';
+    if (native) {
+      message = lastBackup
+        ? `마지막 백업 후 ${Math.floor((now - lastBackup) / DAY_MS)}일이 지났어요. OS 클라우드 자동 백업이 꺼져 있으므로 JSON 백업을 권장합니다.`
+        : '기기에 영구 저장되지만 클라우드 자동 백업은 꺼져 있어요. 기기 변경·분실에 대비해 JSON 백업을 해 두세요.';
+    } else {
+      message = lastBackup
+        ? `마지막 백업 후 ${Math.floor((now - lastBackup) / DAY_MS)}일이 지났어요. JSON 백업을 권장합니다.`
+        : '아직 백업한 적이 없어요. 사이드바에서 JSON 백업을 해 두면 안전합니다.';
+    }
   }
   if (message) writeTs(LAST_REMINDER_KEY, now);
   return message;

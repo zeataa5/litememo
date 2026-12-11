@@ -443,7 +443,7 @@ export class SidebarDrawer {
     let label;
     if (info.native) {
       el.dataset.state = 'persisted';
-      label = '기기 영구 보관됨';
+      label = '기기 영구 보관 · 클라우드 자동 백업 꺼짐';
     } else if (info.persisted === true) {
       el.dataset.state = 'persisted';
       label = '영구 보관됨';
