@@ -8,6 +8,7 @@
  */
 
 import {
+  initStorage,
   getAllNotes,
   saveNote,
   deleteNotePermanent,
@@ -248,6 +249,7 @@ class LiteMemoStore {
   }
 
   async init() {
+    await initStorage();
     let notes = await getAllNotes();
     if (notes.length === 0) {
       const samples = createSampleNotes();

@@ -1,136 +1,91 @@
 /**
- * IndexedDB storage layer for LiteMemo (라이트메모)
- * Separates structured note documents (`notes`) from binary WebP image blobs (`images`).
+ * Storage facade for LiteMemo (라이트메모).
+ *
+ * Delegates all persistence operations to the active StorageAdapter.
+ * Defaults to IndexedDbStorageAdapter on the web; native Capacitor builds can
+ * call `setStorageAdapter(capacitorAdapter)` before `store.init()`.
  */
 
-const DB_NAME = 'LiteMemoDB';
-const DB_VERSION = 1;
-const STORE_NOTES = 'notes';
-const STORE_IMAGES = 'images';
+import { assertStorageAdapter } from './storage/adapter.js';
+import { createIndexedDbAdapter } from './storage/indexedDbAdapter.js';
 
-let dbPromise = null;
+let activeAdapter = createIndexedDbAdapter();
 
-export function openDB() {
-  if (dbPromise) return dbPromise;
-
-  dbPromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-    request.onupgradeneeded = (event) => {
-      const db = event.target.result;
-
-      if (!db.objectStoreNames.contains(STORE_NOTES)) {
-        const noteStore = db.createObjectStore(STORE_NOTES, { keyPath: 'id' });
-        noteStore.createIndex('updatedAt', 'updatedAt', { unique: false });
-        noteStore.createIndex('trashed', 'trashed', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains(STORE_IMAGES)) {
-        const imageStore = db.createObjectStore(STORE_IMAGES, { keyPath: 'id' });
-        imageStore.createIndex('noteId', 'noteId', { unique: false });
-        imageStore.createIndex('createdAt', 'createdAt', { unique: false });
-      }
-    };
-
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => {
-      dbPromise = null;
-      reject(request.error);
-    };
-  });
-
-  return dbPromise;
+/**
+ * Returns the currently active StorageAdapter.
+ */
+export function getStorageAdapter() {
+  return activeAdapter;
 }
 
-function txRequest(req) {
-  return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+/**
+ * Replaces the active StorageAdapter (e.g. with a Capacitor SQLite + Filesystem adapter).
+ */
+export function setStorageAdapter(adapter) {
+  activeAdapter = assertStorageAdapter(adapter);
+  return activeAdapter;
 }
 
-function txComplete(tx) {
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
-  });
+/**
+ * Initializes the active storage backend.
+ */
+export async function initStorage() {
+  return activeAdapter.init();
 }
 
 /* ==================== NOTES ==================== */
 
-export async function getAllNotes() {
-  const db = await openDB();
-  const tx = db.transaction(STORE_NOTES, 'readonly');
-  const notes = await txRequest(tx.objectStore(STORE_NOTES).getAll());
-  return notes.sort((a, b) => {
-    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-    return (b.updatedAt || 0) - (a.updatedAt || 0);
-  });
+export function getAllNotes() {
+  return activeAdapter.getAllNotes();
 }
 
-export async function getNote(id) {
-  const db = await openDB();
-  const tx = db.transaction(STORE_NOTES, 'readonly');
-  return txRequest(tx.objectStore(STORE_NOTES).get(id));
+export function getNote(id) {
+  return activeAdapter.getNote(id);
 }
 
-export async function saveNote(note) {
-  const db = await openDB();
-  const tx = db.transaction(STORE_NOTES, 'readwrite');
-  tx.objectStore(STORE_NOTES).put(note);
-  await txComplete(tx);
-  return note;
+export function saveNote(note) {
+  return activeAdapter.saveNote(note);
 }
 
-export async function deleteNotePermanent(noteId) {
-  const db = await openDB();
-  const tx = db.transaction([STORE_NOTES, STORE_IMAGES], 'readwrite');
-  tx.objectStore(STORE_NOTES).delete(noteId);
-
-  const imgStore = tx.objectStore(STORE_IMAGES);
-  const idx = imgStore.index('noteId');
-  const keys = await txRequest(idx.getAllKeys(noteId));
-  for (const key of keys) {
-    imgStore.delete(key);
-  }
-  await txComplete(tx);
+export function deleteNotePermanent(noteId) {
+  return activeAdapter.deleteNotePermanent(noteId);
 }
 
 /* ==================== IMAGES ==================== */
 
-export async function saveImageRecord(record) {
-  const db = await openDB();
-  const tx = db.transaction(STORE_IMAGES, 'readwrite');
-  tx.objectStore(STORE_IMAGES).put(record);
-  await txComplete(tx);
-  return record;
+export function saveImageRecord(record) {
+  return activeAdapter.saveImage(record);
 }
 
-export async function getImageRecord(imageId) {
-  const db = await openDB();
-  const tx = db.transaction(STORE_IMAGES, 'readonly');
-  return txRequest(tx.objectStore(STORE_IMAGES).get(imageId));
+export function getImageRecord(imageId) {
+  return activeAdapter.getImage(imageId);
 }
 
-export async function deleteImageRecord(imageId) {
-  const db = await openDB();
-  const tx = db.transaction(STORE_IMAGES, 'readwrite');
-  tx.objectStore(STORE_IMAGES).delete(imageId);
-  await txComplete(tx);
+export function getImageUrl(imageId) {
+  return activeAdapter.getImageUrl(imageId);
 }
 
-export async function getAllImages() {
-  const db = await openDB();
-  const tx = db.transaction(STORE_IMAGES, 'readonly');
-  return txRequest(tx.objectStore(STORE_IMAGES).getAll());
+export function deleteImageRecord(imageId) {
+  return activeAdapter.deleteImage(imageId);
+}
+
+export function listImageMeta() {
+  return activeAdapter.listImageMeta();
+}
+
+export function getAllImages() {
+  return activeAdapter.getAllImagesWithBlob();
 }
 
 /**
  * Removes image records that are no longer referenced by any existing note.
  */
 export async function cleanupOrphanImages() {
-  const [notes, images] = await Promise.all([getAllNotes(), getAllImages()]);
+  const [notes, imageMetas] = await Promise.all([
+    activeAdapter.getAllNotes(),
+    activeAdapter.listImageMeta(),
+  ]);
+
   const referencedIds = new Set();
   for (const note of notes) {
     if (!Array.isArray(note.blocks)) continue;
@@ -141,39 +96,40 @@ export async function cleanupOrphanImages() {
     }
   }
 
-  const orphans = images.filter((img) => !referencedIds.has(img.id));
-  if (orphans.length === 0) return 0;
+  const orphanIds = imageMetas
+    .filter((img) => !referencedIds.has(img.id))
+    .map((img) => img.id);
 
-  const db = await openDB();
-  const tx = db.transaction(STORE_IMAGES, 'readwrite');
-  const store = tx.objectStore(STORE_IMAGES);
-  for (const img of orphans) {
-    store.delete(img.id);
-  }
-  await txComplete(tx);
-  return orphans.length;
+  if (orphanIds.length === 0) return 0;
+  await activeAdapter.deleteImages(orphanIds);
+  return orphanIds.length;
 }
 
 /* ==================== STORAGE STATS ==================== */
 
-export async function getStorageStats() {
-  const [notes, images] = await Promise.all([getAllNotes(), getAllImages()]);
+export async function getStorageStats(notesOverride = null) {
+  const [notes, imageMetas] = await Promise.all([
+    Array.isArray(notesOverride) ? Promise.resolve(notesOverride) : activeAdapter.getAllNotes(),
+    activeAdapter.listImageMeta(),
+  ]);
+
   const encoder = new TextEncoder();
   const notesBytes = encoder.encode(JSON.stringify(notes)).length;
 
   let imagesBytes = 0;
   let originalImagesBytes = 0;
-  for (const img of images) {
-    const comp = img.compressedSize ?? (img.blob ? img.blob.size : 0);
+  for (const img of imageMetas) {
+    const comp = img.compressedSize || 0;
     const orig = img.originalSize ?? comp;
     imagesBytes += comp;
     originalImagesBytes += orig;
   }
 
   return {
+    adapterLabel: activeAdapter.label || activeAdapter.name,
     noteCount: notes.filter((n) => !n.trashed).length,
     trashCount: notes.filter((n) => n.trashed).length,
-    imageCount: images.length,
+    imageCount: imageMetas.length,
     notesBytes,
     imagesBytes,
     originalImagesBytes,
@@ -202,7 +158,10 @@ async function dataUrlToBlob(dataUrl, fallbackMime = 'image/webp') {
 }
 
 export async function exportBackupJSON() {
-  const [notes, images] = await Promise.all([getAllNotes(), getAllImages()]);
+  const [notes, images] = await Promise.all([
+    activeAdapter.getAllNotes(),
+    activeAdapter.getAllImagesWithBlob(),
+  ]);
   const serializedImages = [];
 
   for (const img of images) {
@@ -261,20 +220,10 @@ export async function importBackupJSON(payload, mode = 'merge') {
     }
   }
 
-  const db = await openDB();
-  const tx = db.transaction([STORE_NOTES, STORE_IMAGES], 'readwrite');
-  const noteStore = tx.objectStore(STORE_NOTES);
-  const imageStore = tx.objectStore(STORE_IMAGES);
-
-  if (mode === 'replace') {
-    noteStore.clear();
-    imageStore.clear();
-  }
-
-  let restoredNotes = 0;
+  const notesToStore = [];
   for (const note of payload.notes) {
     if (!note || !note.id) continue;
-    noteStore.put({
+    notesToStore.push({
       id: String(note.id),
       title: typeof note.title === 'string' ? note.title : '',
       icon: typeof note.icon === 'string' ? note.icon : '📝',
@@ -286,16 +235,11 @@ export async function importBackupJSON(payload, mode = 'merge') {
       createdAt: Number(note.createdAt) || Date.now(),
       updatedAt: Number(note.updatedAt) || Date.now(),
     });
-    restoredNotes++;
   }
 
-  for (const img of imagesToStore) {
-    imageStore.put(img);
-  }
-
-  await txComplete(tx);
+  await activeAdapter.importData(notesToStore, imagesToStore, mode);
   return {
-    notesCount: restoredNotes,
+    notesCount: notesToStore.length,
     imagesCount: imagesToStore.length,
   };
 }

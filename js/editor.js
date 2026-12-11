@@ -9,7 +9,7 @@
  */
 
 import { createBlock, countChecklistStats, store } from './store.js';
-import { getImageRecord, saveImageRecord, cleanupOrphanImages } from './db.js';
+import { getImageUrl, saveImageRecord, cleanupOrphanImages } from './db.js';
 import { compressImageToWebP, formatBytes } from './imageCompressor.js';
 import { uid } from './store.js';
 
@@ -51,7 +51,6 @@ export class BlockEditor {
     this.el = elements;
     this.callbacks = callbacks;
     this.focusedBlockId = null;
-    this.imageUrlCache = new Map(); // imageId -> objectURL
     this.slashState = {
       open: false,
       blockId: null,
@@ -662,14 +661,7 @@ export class BlockEditor {
 
   async loadImageObjectUrl(imageId) {
     if (!imageId) return null;
-    if (this.imageUrlCache.has(imageId)) {
-      return this.imageUrlCache.get(imageId);
-    }
-    const record = await getImageRecord(imageId);
-    if (!record || !record.blob) return null;
-    const url = URL.createObjectURL(record.blob);
-    this.imageUrlCache.set(imageId, url);
-    return url;
+    return getImageUrl(imageId);
   }
 
   tryMarkdownShortcut(block, textarea) {
@@ -1003,10 +995,6 @@ export class BlockEditor {
           createdAt: Date.now(),
           blob: result.blob,
         });
-
-        // Pre-cache ObjectURL for instant render
-        const url = URL.createObjectURL(result.blob);
-        this.imageUrlCache.set(imageId, url);
 
         const imgBlock = createBlock('image', {
           imageId,

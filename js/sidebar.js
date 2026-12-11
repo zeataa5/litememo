@@ -312,7 +312,8 @@ export class SidebarDrawer {
       const stats = await store.getStats();
       const savedText =
         stats.savedBytes > 0 ? ` · ${formatBytes(stats.savedBytes)} 절감` : '';
-      this.el.storageStats.textContent = `IndexedDB 분리 저장 · 본문 ${formatBytes(stats.notesBytes)} · 이미지 ${stats.imageCount}장 (${formatBytes(stats.imagesBytes)})${savedText}`;
+      const label = stats.adapterLabel || '로컬 분리 저장';
+      this.el.storageStats.textContent = `${label} · 본문 ${formatBytes(stats.notesBytes)} · 이미지 ${stats.imageCount}장 (${formatBytes(stats.imagesBytes)})${savedText}`;
     } catch {
       this.el.storageStats.textContent = 'IndexedDB 로컬 저장소 활성';
     }
