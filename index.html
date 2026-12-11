@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#ffffff" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>라이트메모 — 가벼운 노션 스타일 메모</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile Drawer Backdrop -->
+    <div id="sidebarBackdrop" class="sidebar-backdrop" hidden></div>
+
+    <!-- Left Sidebar / Mobile Drawer -->
+    <aside id="sidebarDrawer" class="sidebar" aria-label="메모 목록 및 필터">
+      <div class="sidebar-header">
+        <div class="brand-wrap">
+          <span class="brand-mark" aria-hidden="true">✦</span>
+          <div>
+            <div class="brand-name">라이트메모</div>
+            <div class="brand-sub">LiteMemo · Offline Notion</div>
+          </div>
+        </div>
+        <div class="sidebar-header-actions">
+          <button id="sidebarNewNoteBtn" type="button" class="icon-btn primary-ghost" title="새 메모" aria-label="새 메모">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          </button>
+          <button id="sidebarCloseBtn" type="button" class="icon-btn mobile-only" title="닫기" aria-label="목록 닫기">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Search -->
+      <div class="sidebar-search">
+        <svg class="search-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        <input id="searchNotesInput" type="search" placeholder="제목, 본문, #태그 검색…" autocomplete="off" />
+        <button id="searchClearBtn" type="button" class="search-clear-btn" hidden aria-label="검색어 지우기">×</button>
+      </div>
+
+      <!-- Tag Filter Chips -->
+      <div id="tagFilterBar" class="tag-filter-bar" role="tablist" aria-label="태그 필터"></div>
+
+      <!-- Notes List -->
+      <div id="noteList" class="note-list" role="list"></div>
+
+      <!-- Storage Stats + JSON Backup / Restore -->
+      <div class="sidebar-footer">
+        <div id="storageStatsText" class="storage-stats">IndexedDB 저장소 계산 중…</div>
+        <div class="backup-actions">
+          <button id="backupJsonBtn" type="button" class="sidebar-action-btn">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M10 3v9m0 0l-3.5-3.5M10 12l3.5-3.5M4 15.5h12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>JSON 백업</span>
+          </button>
+          <button id="restoreJsonBtn" type="button" class="sidebar-action-btn">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M10 13V4m0 0L6.5 7.5M10 4l3.5 3.5M4 15.5h12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>JSON 복원</span>
+          </button>
+          <input id="restoreJsonInput" type="file" accept="application/json,.json" hidden />
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Top Minimal Header -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="openSidebarBtn" type="button" class="icon-btn" title="메모 목록" aria-label="메모 목록 열기">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+            </svg>
+            <span class="topbar-list-label">목록</span>
+          </button>
+        </div>
+
+        <div class="topbar-center">
+          <div class="save-pill" title="0.7초 자동 저장 · 30초 안전 저장 · 화면 전환 즉시 저장">
+            <span id="saveDot" class="save-dot" data-status="saved"></span>
+            <span id="saveStatusText">저장됨</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button id="pinNoteBtn" type="button" class="icon-btn" title="상단 고정" aria-label="상단 고정">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M10 3.2l2.05 4.15 4.58.67-3.31 3.23.78 4.56L10 13.65l-4.1 2.16.78-4.56-3.31-3.23 4.58-.67L10 3.2z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button id="quickNewNoteBtn" type="button" class="icon-btn" title="새 메모 작성" aria-label="새 메모 작성">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <div class="more-menu-anchor">
+            <button id="moreMenuBtn" type="button" class="icon-btn" title="더 보기" aria-label="더 보기 메뉴">
+              <svg viewBox="0 0 20 20" fill="none">
+                <circle cx="4.5" cy="10" r="1.4" fill="currentColor"/>
+                <circle cx="10" cy="10" r="1.4" fill="currentColor"/>
+                <circle cx="15.5" cy="10" r="1.4" fill="currentColor"/>
+              </svg>
+            </button>
+            <div id="moreMenuPopover" class="popover-menu" hidden>
+              <button id="manualSaveBtn" type="button" class="popover-item">지금 즉시 저장</button>
+              <button id="exportMdBtn" type="button" class="popover-item">Markdown (.md) 내보내기</button>
+              <button id="duplicateNoteBtn" type="button" class="popover-item">현재 메모 복제</button>
+              <button id="themeToggleBtn" type="button" class="popover-item">다크 모드</button>
+              <div class="popover-divider"></div>
+              <button id="trashNoteBtn" type="button" class="popover-item is-danger">휴지통으로 이동</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Scrollable Notion Page -->
+      <main id="editorScroll" class="editor-scroll">
+        <div id="coverStrip" class="cover-strip" data-cover="" hidden></div>
+
+        <div id="trashBanner" class="trash-banner" hidden>
+          <span>이 메모는 휴지통에 있습니다.</span>
+          <div class="trash-banner-actions">
+            <button id="trashRestoreBtn" type="button" class="banner-btn">복구</button>
+            <button id="trashDeleteBtn" type="button" class="banner-btn is-danger">영구 삭제</button>
+          </div>
+        </div>
+
+        <article id="editorBody" class="editor-page">
+          <!-- Page Icon & Subtle Cover Action -->
+          <div class="page-controls">
+            <div class="page-icon-anchor">
+              <button id="pageIconBtn" type="button" class="page-icon-btn" title="아이콘 변경">✦</button>
+              <div id="iconPopover" class="icon-popover" hidden></div>
+            </div>
+            <button id="coverCycleBtn" type="button" class="subtle-page-btn" title="커버 색상 변경">
+              커버 변경
+            </button>
+          </div>
+
+          <!-- Notion Page Title -->
+          <textarea
+            id="noteTitleInput"
+            class="page-title-input"
+            rows="1"
+            placeholder="제목 없음"
+            aria-label="메모 제목"
+          ></textarea>
+
+          <!-- Inline Tags Bar -->
+          <div class="page-tags-row">
+            <div id="noteTagsList" class="page-tags-list"></div>
+            <input
+              id="addTagInput"
+              type="text"
+              class="add-tag-input"
+              placeholder="+ 태그 추가"
+              maxlength="24"
+              aria-label="태그 추가"
+            />
+          </div>
+
+          <!-- Blocks -->
+          <div id="blocksList" class="blocks-list"></div>
+
+          <!-- Clickable tail area to append paragraph easily on mobile -->
+          <div id="editorTail" class="editor-tail" aria-hidden="true"></div>
+
+          <!-- Minimal Notion-style Footer Stats -->
+          <footer id="editorFooterMeta" class="editor-footer-meta"></footer>
+        </article>
+      </main>
+
+      <!-- Keyboard-Aware Sticky Bottom Toolbar -->
+      <div id="keyboardToolbar" class="keyboard-toolbar" role="toolbar" aria-label="편집 툴바">
+        <div class="toolbar-scroll">
+          <button type="button" class="tb-btn tb-photo" data-action="album" title="앨범에서 사진 추가 (1080px WebP 자동 압축)">
+            <svg viewBox="0 0 20 20" fill="none">
+              <rect x="3" y="4" width="14" height="12" rx="2.2" stroke="currentColor" stroke-width="1.5"/>
+              <circle cx="7.5" cy="8.2" r="1.2" fill="currentColor"/>
+              <path d="M3.8 14l3.7-3.6 2.6 2.5 2.4-2.3L16.2 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>사진</span>
+          </button>
+
+          <button type="button" class="tb-btn" data-action="camera" title="카메라 촬영 후 자동 압축">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M3.2 7.2A2 2 0 015.2 5.2h1.3l1-1.5h5l1 1.5h1.3a2 2 0 012 2v6.6a2 2 0 01-2 2H5.2a2 2 0 01-2-2V7.2z" stroke="currentColor" stroke-width="1.5"/>
+              <circle cx="10" cy="10.4" r="2.6" stroke="currentColor" stroke-width="1.5"/>
+            </svg>
+            <span>카메라</span>
+          </button>
+
+          <span class="tb-sep" aria-hidden="true"></span>
+
+          <button type="button" class="tb-btn" data-action="todo" title="할일 체크박스">
+            <svg viewBox="0 0 20 20" fill="none">
+              <rect x="3.5" y="3.5" width="13" height="13" rx="3" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M6.8 10.2l2.1 2.1 4.4-4.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>할일</span>
+          </button>
+
+          <button type="button" class="tb-btn" data-action="heading" title="소제목 (H2 / H3 전환)">
+            <span class="tb-glyph">H</span>
+            <span>소제목</span>
+          </button>
+
+          <button type="button" class="tb-btn" data-action="bullet" title="글머리 목록">
+            <svg viewBox="0 0 20 20" fill="none">
+              <circle cx="4.5" cy="6" r="1.2" fill="currentColor"/>
+              <circle cx="4.5" cy="10" r="1.2" fill="currentColor"/>
+              <circle cx="4.5" cy="14" r="1.2" fill="currentColor"/>
+              <path d="M8 6h8.5M8 10h8.5M8 14h8.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span>목록</span>
+          </button>
+
+          <button type="button" class="tb-btn" data-action="quote" title="인용문">
+            <span class="tb-glyph">❝</span>
+            <span>인용</span>
+          </button>
+
+          <button type="button" class="tb-btn" data-action="callout" title="콜아웃 박스">
+            <span class="tb-glyph">💡</span>
+            <span>콜아웃</span>
+          </button>
+
+          <button type="button" class="tb-btn" data-action="divider" title="구분선">
+            <span class="tb-glyph">―</span>
+            <span>구분선</span>
+          </button>
+
+          <span class="tb-sep" aria-hidden="true"></span>
+
+          <button type="button" class="tb-btn tb-icon-only" data-action="move-up" title="블록 위로 이동" aria-label="블록 위로 이동">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M10 15V5m0 0l-4 4m4-4l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button type="button" class="tb-btn tb-icon-only" data-action="move-down" title="블록 아래로 이동" aria-label="블록 아래로 이동">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M10 5v10m0 0l-4-4m4 4l4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button type="button" class="tb-btn tb-icon-only" data-action="undo" title="실행 취소" aria-label="실행 취소">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M7.5 6.5L4 10l3.5 3.5M4.5 10h7a4 4 0 110 8H9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button type="button" class="tb-btn tb-icon-only" data-action="redo" title="다시 실행" aria-label="다시 실행">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M12.5 6.5L16 10l-3.5 3.5M15.5 10h-7a4 4 0 100 8H11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+
+        <button type="button" class="tb-done-btn" data-action="dismiss-kb" title="키보드 내리기" aria-label="키보드 내리기">
+          완료
+        </button>
+
+        <!-- Hidden File Inputs for Album & Camera -->
+        <input id="albumFileInput" type="file" accept="image/*" multiple hidden />
+        <input id="cameraFileInput" type="file" accept="image/*" capture="environment" hidden />
+      </div>
+    </div>
+  </div>
+
+  <!-- Slash Command Popover -->
+  <div id="slashMenu" class="slash-menu" role="listbox" hidden></div>
+
+  <!-- Image Lightbox Modal -->
+  <div id="imageLightbox" class="lightbox" hidden>
+    <button id="lightboxCloseBtn" type="button" class="lightbox-close" aria-label="닫기">×</button>
+    <img id="lightboxImg" class="lightbox-img" alt="확대 이미지" />
+    <div id="lightboxInfo" class="lightbox-info"></div>
+  </div>
+
+  <!-- JSON Restore Choice Modal -->
+  <div id="restoreModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="restoreModalTitle">
+      <h2 id="restoreModalTitle" class="modal-title">JSON 백업 복원</h2>
+      <p id="restoreModalSummary" class="modal-desc"></p>
+      <div class="modal-actions">
+        <button id="restoreMergeBtn" type="button" class="modal-btn primary">기존 메모와 병합</button>
+        <button id="restoreReplaceBtn" type="button" class="modal-btn danger">전체 덮어쓰기</button>
+        <button id="restoreCancelBtn" type="button" class="modal-btn ghost">취소</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

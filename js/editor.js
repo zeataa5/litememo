@@ -1,0 +1,1243 @@
+/**
+ * Notion-style Block Editor for LiteMemo.
+ * Supports:
+ * - Paragraph, H1, H2, H3, To-do checkbox, Bullet, Quote, Callout, Divider, Image
+ * - Korean IME-safe auto-expanding textareas
+ * - Instant Markdown shortcuts (# , ## , ### , [] , - , > , ! , ---)
+ * - `/` Slash command menu
+ * - Image compression badge, caption, lightbox zoom, drag & drop, and clipboard paste
+ */
+
+import { createBlock, countChecklistStats, store } from './store.js';
+import { getImageRecord, saveImageRecord, cleanupOrphanImages } from './db.js';
+import { compressImageToWebP, formatBytes } from './imageCompressor.js';
+import { uid } from './store.js';
+
+const SLASH_ITEMS = [
+  { type: 'h2', icon: 'H2', label: '소제목', desc: '섹션을 나누는 중간 제목', keywords: '소제목 제목 heading h2' },
+  { type: 'h3', icon: 'H3', label: '작은 제목', desc: '세부 항목 제목', keywords: '작은제목 소제목 heading h3' },
+  { type: 'todo', icon: '☑', label: '할일 체크박스', desc: '완료 여부를 체크하는 할일', keywords: '할일 체크박스 todo task' },
+  { type: 'image', icon: '🖼', label: '사진 첨부 (WebP)', desc: '1080px 자동 압축 이미지', keywords: '사진 이미지 photo image' },
+  { type: 'bullet', icon: '•', label: '글머리 목록', desc: '간단한 불릿 리스트', keywords: '목록 불릿 list bullet' },
+  { type: 'quote', icon: '❝', label: '인용문', desc: '핵심 문장 강조', keywords: '인용 quote' },
+  { type: 'callout', icon: '💡', label: '콜아웃', desc: '눈에 띄는 메모 박스', keywords: '콜아웃 알림 callout tip' },
+  { type: 'divider', icon: '―', label: '구분선', desc: '문단을 깔끔하게 분리', keywords: '구분선 선 divider hr' },
+  { type: 'paragraph', icon: '¶', label: '본문 텍스트', desc: '일반 문단으로 전환', keywords: '본문 텍스트 paragraph text' },
+];
+
+const PAGE_ICONS = ['📝', '✦', '🌿', '💡', '📌', '📷', '⚡', '🎯', '📚', '☕', '🧭', '🗂️', '✨', '🎨', '🔧', '🗓️'];
+const COVER_PRESETS = [
+  { id: '', label: '없음' },
+  { id: 'warm-paper', label: '샌드' },
+  { id: 'sage-mist', label: '세이지' },
+  { id: 'sky-fog', label: '스카이' },
+  { id: 'rose-clay', label: '로즈' },
+  { id: 'slate-ink', label: '슬레이트' },
+];
+
+const PLACEHOLDERS = {
+  paragraph: "내용을 입력하거나 '/'로 블록 추가…",
+  h1: '큰 제목',
+  h2: '소제목',
+  h3: '작은 제목',
+  todo: '할 일을 입력하세요',
+  bullet: '목록 항목',
+  quote: '인용할 문장을 입력하세요',
+  callout: '핵심 포인트나 팁을 적어 보세요',
+};
+
+export class BlockEditor {
+  constructor(elements, callbacks = {}) {
+    this.el = elements;
+    this.callbacks = callbacks;
+    this.focusedBlockId = null;
+    this.imageUrlCache = new Map(); // imageId -> objectURL
+    this.slashState = {
+      open: false,
+      blockId: null,
+      query: '',
+      selectedIndex: 0,
+      items: SLASH_ITEMS,
+    };
+
+    this.bindStaticEvents();
+  }
+
+  bindStaticEvents() {
+    // Title input
+    this.el.titleInput.addEventListener('input', () => {
+      const note = store.getActiveNote();
+      if (!note || note.trashed) return;
+      store.pushHistory();
+      note.title = this.el.titleInput.value;
+      this.autoResizeTextarea(this.el.titleInput);
+      store.scheduleAutoSave('제목 수정');
+      this.renderFooterStats();
+    });
+
+    this.el.titleInput.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const note = store.getActiveNote();
+        if (!note) return;
+        if (!note.blocks.length) {
+          note.blocks.push(createBlock('paragraph'));
+          this.renderBlocks();
+        }
+        this.focusBlock(note.blocks[0].id, 0);
+      }
+    });
+
+    // Icon picker button
+    this.el.iconBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleIconPopover();
+    });
+
+    // Cover toggle button
+    this.el.coverBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.cycleCover();
+    });
+
+    // Add tag inline input
+    this.el.tagInput.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' || e.key === ',') {
+        e.preventDefault();
+        const val = this.el.tagInput.value.trim();
+        if (val && store.addTagToActive(val)) {
+          this.el.tagInput.value = '';
+          this.renderTags();
+        } else {
+          this.el.tagInput.value = '';
+        }
+      }
+    });
+
+    this.el.tagInput.addEventListener('blur', () => {
+      const val = this.el.tagInput.value.trim();
+      if (val && store.addTagToActive(val)) {
+        this.el.tagInput.value = '';
+        this.renderTags();
+      }
+    });
+
+    // Click empty area below blocks to focus last paragraph or append new one
+    this.el.editorTail.addEventListener('click', () => {
+      const note = store.getActiveNote();
+      if (!note || note.trashed) return;
+      const last = note.blocks[note.blocks.length - 1];
+      if (!last || last.type === 'image' || last.type === 'divider') {
+        store.pushHistory(true);
+        const blk = createBlock('paragraph');
+        note.blocks.push(blk);
+        store.scheduleAutoSave('문단 추가');
+        this.renderBlocks();
+        this.focusBlock(blk.id, 0);
+      } else {
+        this.focusBlock(last.id, (last.text || '').length);
+      }
+    });
+
+    // Drag & drop image files onto editor
+    const dropZone = this.el.scrollContainer;
+    dropZone.addEventListener('dragover', (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')) {
+        e.preventDefault();
+        dropZone.classList.add('is-dragover');
+      }
+    });
+    dropZone.addEventListener('dragleave', (e) => {
+      if (!dropZone.contains(e.relatedTarget)) {
+        dropZone.classList.remove('is-dragover');
+      }
+    });
+    dropZone.addEventListener('drop', async (e) => {
+      dropZone.classList.remove('is-dragover');
+      const files = Array.from(e.dataTransfer?.files || []).filter((f) =>
+        f.type.startsWith('image/')
+      );
+      if (files.length > 0) {
+        e.preventDefault();
+        await this.insertImageFiles(files);
+      }
+    });
+
+    // Clipboard paste image support
+    document.addEventListener('paste', async (e) => {
+      const items = Array.from(e.clipboardData?.items || []);
+      const imageFiles = items
+        .filter((item) => item.type.startsWith('image/'))
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
+      if (imageFiles.length > 0) {
+        e.preventDefault();
+        await this.insertImageFiles(imageFiles);
+      }
+    });
+
+    // Close popovers on outside click
+    document.addEventListener('click', (e) => {
+      if (!this.el.slashMenu.contains(e.target)) {
+        this.closeSlashMenu();
+      }
+      if (!this.el.iconPopover.contains(e.target) && e.target !== this.el.iconBtn) {
+        this.el.iconPopover.hidden = true;
+      }
+    });
+
+    // Trash banner actions
+    this.el.trashRestoreBtn.addEventListener('click', async () => {
+      const note = store.getActiveNote();
+      if (!note) return;
+      await store.restoreFromTrash(note.id);
+      this.render();
+      this.callbacks.onToast?.('메모를 복구했습니다.');
+    });
+
+    this.el.trashDeleteBtn.addEventListener('click', async () => {
+      const note = store.getActiveNote();
+      if (!note) return;
+      if (!confirm('이 메모와 첨부 이미지를 영구 삭제할까요?')) return;
+      await store.deletePermanently(note.id);
+      this.callbacks.onToast?.('메모를 영구 삭제했습니다.');
+    });
+
+    // Lightbox close
+    this.el.lightboxClose.addEventListener('click', () => this.closeLightbox());
+    this.el.lightbox.addEventListener('click', (e) => {
+      if (e.target === this.el.lightbox) this.closeLightbox();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        this.closeLightbox();
+        this.closeSlashMenu();
+        this.el.iconPopover.hidden = true;
+      }
+    });
+
+    // Re-measure all textareas on orientation / viewport / container resize
+    const resizeAll = () => {
+      this.autoResizeTextarea(this.el.titleInput);
+      this.el.blocksList.querySelectorAll('textarea.block-input').forEach((ta) => {
+        this.autoResizeTextarea(ta);
+      });
+    };
+    window.addEventListener('resize', resizeAll);
+    if (typeof ResizeObserver === 'function') {
+      this.resizeObserver = new ResizeObserver(resizeAll);
+      this.resizeObserver.observe(this.el.blocksList);
+    }
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(resizeAll).catch(() => {});
+    }
+  }
+
+  render() {
+    const note = store.getActiveNote();
+    if (!note) return;
+
+    // Cover strip
+    this.el.coverStrip.dataset.cover = note.cover || '';
+    this.el.coverStrip.hidden = !note.cover;
+
+    // Trash banner
+    this.el.trashBanner.hidden = !note.trashed;
+    this.el.editorBody.classList.toggle('is-readonly', Boolean(note.trashed));
+
+    // Icon & Title
+    this.el.iconBtn.textContent = note.icon || '📝';
+    if (this.el.titleInput.value !== (note.title || '')) {
+      this.el.titleInput.value = note.title || '';
+    }
+    this.el.titleInput.readOnly = Boolean(note.trashed);
+    this.autoResizeTextarea(this.el.titleInput);
+
+    this.renderTags();
+    this.renderBlocks();
+    this.renderFooterStats();
+  }
+
+  renderMetaOnly() {
+    const note = store.getActiveNote();
+    if (!note) return;
+    this.el.coverStrip.dataset.cover = note.cover || '';
+    this.el.coverStrip.hidden = !note.cover;
+    this.el.iconBtn.textContent = note.icon || '📝';
+    this.el.trashBanner.hidden = !note.trashed;
+    this.el.editorBody.classList.toggle('is-readonly', Boolean(note.trashed));
+    this.renderTags();
+    this.renderFooterStats();
+  }
+
+  renderTags() {
+    const note = store.getActiveNote();
+    if (!note) return;
+    const container = this.el.tagsList;
+    container.innerHTML = '';
+
+    for (const tag of note.tags || []) {
+      const chip = document.createElement('span');
+      chip.className = 'tag-pill';
+      chip.innerHTML = `<span class="tag-hash">#</span><span class="tag-text"></span>`;
+      chip.querySelector('.tag-text').textContent = tag;
+
+      if (!note.trashed) {
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'tag-remove';
+        removeBtn.setAttribute('aria-label', `${tag} 태그 삭제`);
+        removeBtn.textContent = '×';
+        removeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          store.removeTagFromActive(tag);
+        });
+        chip.appendChild(removeBtn);
+      }
+
+      chip.addEventListener('click', () => {
+        this.callbacks.onTagClick?.(tag);
+      });
+
+      container.appendChild(chip);
+    }
+
+    this.el.tagInput.hidden = Boolean(note.trashed);
+  }
+
+  renderFooterStats() {
+    const note = store.getActiveNote();
+    if (!note) return;
+    const { total, done, chars, images } = countChecklistStats(note);
+
+    const parts = [];
+    if (total > 0) {
+      const pct = Math.round((done / total) * 100);
+      parts.push(`할일 ${done}/${total} (${pct}%)`);
+    }
+    if (images > 0) {
+      parts.push(`사진 ${images}장`);
+    }
+    parts.push(`${chars.toLocaleString('ko-KR')}자`);
+
+    const updated = new Date(note.updatedAt || Date.now());
+    const timeStr = updated.toLocaleTimeString('ko-KR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    parts.push(`수정 ${timeStr}`);
+
+    this.el.footerMeta.textContent = parts.join(' · ');
+  }
+
+  renderBlocks() {
+    const note = store.getActiveNote();
+    if (!note) return;
+    if (!Array.isArray(note.blocks) || note.blocks.length === 0) {
+      note.blocks = [createBlock('paragraph')];
+    }
+
+    const listEl = this.el.blocksList;
+    listEl.innerHTML = '';
+
+    note.blocks.forEach((block, index) => {
+      const row = this.createBlockRow(block, index, note);
+      listEl.appendChild(row);
+    });
+
+    // Auto-size all textareas after DOM insertion
+    requestAnimationFrame(() => {
+      listEl.querySelectorAll('textarea.block-input').forEach((ta) => {
+        this.autoResizeTextarea(ta);
+      });
+    });
+
+    this.callbacks.onFocusChange?.(this.getFocusedBlock());
+  }
+
+  createBlockRow(block, index, note) {
+    const row = document.createElement('div');
+    row.className = `block-row block-type-${block.type}`;
+    row.dataset.blockId = block.id;
+    if (block.id === this.focusedBlockId) {
+      row.classList.add('is-focused');
+    }
+
+    if (block.type === 'divider') {
+      const hrWrap = document.createElement('div');
+      hrWrap.className = 'block-divider-wrap';
+      hrWrap.innerHTML = `<hr class="block-divider-line" />`;
+      if (!note.trashed) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'block-mini-delete';
+        delBtn.title = '구분선 삭제';
+        delBtn.textContent = '×';
+        delBtn.addEventListener('click', () => this.deleteBlock(block.id));
+        hrWrap.appendChild(delBtn);
+      }
+      row.appendChild(hrWrap);
+      return row;
+    }
+
+    if (block.type === 'image') {
+      row.appendChild(this.createImageBlockElement(block, note));
+      return row;
+    }
+
+    // Prefix adornments for todo / bullet / callout
+    if (block.type === 'todo') {
+      const checkBtn = document.createElement('button');
+      checkBtn.type = 'button';
+      checkBtn.className = `todo-checkbox ${block.checked ? 'is-checked' : ''}`;
+      checkBtn.setAttribute('aria-pressed', String(Boolean(block.checked)));
+      checkBtn.setAttribute('aria-label', '할일 완료 토글');
+      checkBtn.innerHTML = block.checked
+        ? `<svg viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+        : '';
+      checkBtn.addEventListener('click', () => {
+        if (note.trashed) return;
+        store.pushHistory(true);
+        block.checked = !block.checked;
+        checkBtn.classList.toggle('is-checked', block.checked);
+        checkBtn.setAttribute('aria-pressed', String(block.checked));
+        checkBtn.innerHTML = block.checked
+          ? `<svg viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+          : '';
+        row.classList.toggle('is-checked', block.checked);
+        store.scheduleAutoSave('할일 체크');
+        this.renderFooterStats();
+      });
+      if (block.checked) row.classList.add('is-checked');
+      row.appendChild(checkBtn);
+    } else if (block.type === 'bullet') {
+      const dot = document.createElement('span');
+      dot.className = 'bullet-marker';
+      dot.setAttribute('aria-hidden', 'true');
+      dot.textContent = '•';
+      row.appendChild(dot);
+    } else if (block.type === 'callout') {
+      const emojiBtn = document.createElement('button');
+      emojiBtn.type = 'button';
+      emojiBtn.className = 'callout-emoji-btn';
+      emojiBtn.textContent = block.emoji || '💡';
+      emojiBtn.title = '아이콘 변경';
+      const calloutEmojis = ['💡', '📸', '📌', '⚡', '✅', '⚠️', '📝', '✨'];
+      emojiBtn.addEventListener('click', () => {
+        if (note.trashed) return;
+        store.pushHistory(true);
+        const curIdx = calloutEmojis.indexOf(block.emoji || '💡');
+        block.emoji = calloutEmojis[(curIdx + 1) % calloutEmojis.length];
+        emojiBtn.textContent = block.emoji;
+        store.scheduleAutoSave('콜아웃 아이콘 변경');
+      });
+      row.appendChild(emojiBtn);
+    }
+
+    const textarea = document.createElement('textarea');
+    textarea.className = 'block-input';
+    textarea.rows = 1;
+    textarea.value = block.text || '';
+    textarea.placeholder = PLACEHOLDERS[block.type] || PLACEHOLDERS.paragraph;
+    textarea.readOnly = Boolean(note.trashed);
+    textarea.dataset.blockId = block.id;
+
+    textarea.addEventListener('focus', () => {
+      this.setFocusedBlock(block.id);
+    });
+
+    textarea.addEventListener('input', (e) => {
+      if (note.trashed) return;
+      store.pushHistory();
+      block.text = textarea.value;
+      this.autoResizeTextarea(textarea);
+
+      // Markdown shortcut conversion (only when not composing Hangul)
+      if (!e.isComposing) {
+        if (this.tryMarkdownShortcut(block, textarea)) {
+          return;
+        }
+      }
+
+      // Slash menu trigger
+      if (block.type === 'paragraph' && block.text.startsWith('/') && !block.text.includes('\n')) {
+        const query = block.text.slice(1).trim();
+        if (query.length <= 16) {
+          this.openSlashMenu(block.id, textarea, query);
+        } else {
+          this.closeSlashMenu();
+        }
+      } else if (this.slashState.open && this.slashState.blockId === block.id) {
+        this.closeSlashMenu();
+      }
+
+      store.scheduleAutoSave('내용 입력');
+      this.renderFooterStats();
+    });
+
+    textarea.addEventListener('keydown', (e) => {
+      if (note.trashed) return;
+      if (e.isComposing || e.keyCode === 229) return;
+
+      // Slash menu keyboard navigation
+      if (this.slashState.open && this.slashState.blockId === block.id) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          this.moveSlashSelection(1);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          this.moveSlashSelection(-1);
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.confirmSlashSelection();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this.closeSlashMenu();
+          return;
+        }
+      }
+
+      // Enter: split block or continue list/todo
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        this.handleBlockEnter(block, textarea);
+        return;
+      }
+
+      // Backspace at position 0: downgrade block type or merge with previous block
+      if (
+        e.key === 'Backspace' &&
+        textarea.selectionStart === 0 &&
+        textarea.selectionEnd === 0
+      ) {
+        this.handleBlockBackspaceAtStart(block, index, e);
+        return;
+      }
+
+      // ArrowUp at start -> focus previous block
+      if (e.key === 'ArrowUp' && textarea.selectionStart === 0 && index > 0) {
+        const prev = this.findAdjacentTextBlock(index, -1);
+        if (prev) {
+          e.preventDefault();
+          this.focusBlock(prev.id, (prev.text || '').length);
+        }
+      }
+
+      // ArrowDown at end -> focus next block
+      if (
+        e.key === 'ArrowDown' &&
+        textarea.selectionStart === textarea.value.length &&
+        index < note.blocks.length - 1
+      ) {
+        const next = this.findAdjacentTextBlock(index, 1);
+        if (next) {
+          e.preventDefault();
+          this.focusBlock(next.id, 0);
+        }
+      }
+    });
+
+    row.appendChild(textarea);
+    return row;
+  }
+
+  createImageBlockElement(block, note) {
+    const figure = document.createElement('figure');
+    figure.className = 'image-block-card';
+
+    const mediaWrap = document.createElement('div');
+    mediaWrap.className = 'image-media-wrap';
+
+    const imgEl = document.createElement('img');
+    imgEl.className = 'image-block-img';
+    imgEl.alt = block.caption || '첨부 사진';
+    imgEl.decoding = 'async';
+
+    const placeholder = document.createElement('div');
+    placeholder.className = 'image-loading-placeholder';
+    placeholder.textContent = '이미지 불러오는 중…';
+
+    mediaWrap.appendChild(imgEl);
+    mediaWrap.appendChild(placeholder);
+
+    // Compression savings badge overlay
+    const meta = block.meta || {};
+    const badgeBar = document.createElement('div');
+    badgeBar.className = 'image-badge-row';
+
+    const savingsBadge = document.createElement('span');
+    savingsBadge.className = 'compression-badge';
+    if (meta.originalSize && meta.compressedSize) {
+      const pct = meta.savingsPercent ?? 0;
+      const fmt = meta.formatLabel || 'WebP';
+      savingsBadge.innerHTML = `<span class="badge-dot"></span><strong>${fmt}</strong> ${formatBytes(meta.originalSize)} → ${formatBytes(meta.compressedSize)}${pct > 0 ? ` <em>-${pct}%</em>` : ''}`;
+    } else {
+      savingsBadge.innerHTML = `<span class="badge-dot"></span><strong>WebP</strong> IndexedDB 분리 저장`;
+    }
+    badgeBar.appendChild(savingsBadge);
+
+    if (meta.width && meta.height) {
+      const dimBadge = document.createElement('span');
+      dimBadge.className = 'dimension-badge';
+      dimBadge.textContent = `${meta.width}×${meta.height}`;
+      badgeBar.appendChild(dimBadge);
+    }
+
+    if (!note.trashed) {
+      const actions = document.createElement('div');
+      actions.className = 'image-block-actions';
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'image-delete-btn';
+      delBtn.setAttribute('aria-label', '이미지 삭제');
+      delBtn.textContent = '삭제';
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.deleteBlock(block.id);
+      });
+      actions.appendChild(delBtn);
+      badgeBar.appendChild(actions);
+    }
+
+    // Load blob asynchronously from IndexedDB
+    this.loadImageObjectUrl(block.imageId)
+      .then((url) => {
+        if (!url) {
+          placeholder.textContent = '이미지를 찾을 수 없습니다.';
+          return;
+        }
+        const markLoaded = () => {
+          placeholder.remove();
+          imgEl.classList.add('is-loaded');
+        };
+        imgEl.onload = markLoaded;
+        imgEl.onerror = () => {
+          placeholder.textContent = '이미지를 표시할 수 없습니다.';
+        };
+        imgEl.src = url;
+        if (imgEl.complete && imgEl.naturalWidth > 0) {
+          markLoaded();
+        }
+        imgEl.addEventListener('click', () => {
+          this.openLightbox(url, block);
+        });
+      })
+      .catch(() => {
+        placeholder.textContent = '이미지 로드 오류';
+      });
+
+    figure.appendChild(mediaWrap);
+    figure.appendChild(badgeBar);
+
+    // Optional Notion-style caption
+    const captionInput = document.createElement('input');
+    captionInput.type = 'text';
+    captionInput.className = 'image-caption-input';
+    captionInput.placeholder = '이미지 설명(캡션) 추가…';
+    captionInput.value = block.caption || '';
+    captionInput.readOnly = Boolean(note.trashed);
+    captionInput.addEventListener('focus', () => this.setFocusedBlock(block.id));
+    captionInput.addEventListener('input', () => {
+      if (note.trashed) return;
+      store.pushHistory();
+      block.caption = captionInput.value;
+      store.scheduleAutoSave('캡션 수정');
+      this.renderFooterStats();
+    });
+    figure.appendChild(captionInput);
+
+    figure.addEventListener('click', () => this.setFocusedBlock(block.id));
+
+    return figure;
+  }
+
+  async loadImageObjectUrl(imageId) {
+    if (!imageId) return null;
+    if (this.imageUrlCache.has(imageId)) {
+      return this.imageUrlCache.get(imageId);
+    }
+    const record = await getImageRecord(imageId);
+    if (!record || !record.blob) return null;
+    const url = URL.createObjectURL(record.blob);
+    this.imageUrlCache.set(imageId, url);
+    return url;
+  }
+
+  tryMarkdownShortcut(block, textarea) {
+    if (block.type !== 'paragraph') return false;
+    const val = textarea.value;
+    const rules = [
+      { prefix: '### ', type: 'h3' },
+      { prefix: '## ', type: 'h2' },
+      { prefix: '# ', type: 'h1' },
+      { prefix: '[] ', type: 'todo' },
+      { prefix: '[ ] ', type: 'todo' },
+      { prefix: '- ', type: 'bullet' },
+      { prefix: '* ', type: 'bullet' },
+      { prefix: '> ', type: 'quote' },
+      { prefix: '! ', type: 'callout' },
+    ];
+
+    for (const rule of rules) {
+      if (val.startsWith(rule.prefix)) {
+        store.pushHistory(true);
+        block.type = rule.type;
+        block.text = val.slice(rule.prefix.length);
+        if (rule.type === 'todo') block.checked = false;
+        if (rule.type === 'callout') block.emoji = '💡';
+        this.closeSlashMenu();
+        store.scheduleAutoSave('블록 변환');
+        this.renderBlocks();
+        this.focusBlock(block.id, 0);
+        return true;
+      }
+    }
+
+    if (val === '---' || val === '--- ') {
+      const note = store.getActiveNote();
+      if (!note) return false;
+      const idx = note.blocks.findIndex((b) => b.id === block.id);
+      if (idx === -1) return false;
+      store.pushHistory(true);
+      block.type = 'divider';
+      block.text = '';
+      const nextPara = createBlock('paragraph');
+      note.blocks.splice(idx + 1, 0, nextPara);
+      this.closeSlashMenu();
+      store.scheduleAutoSave('구분선 추가');
+      this.renderBlocks();
+      this.focusBlock(nextPara.id, 0);
+      return true;
+    }
+
+    return false;
+  }
+
+  handleBlockEnter(block, textarea) {
+    const note = store.getActiveNote();
+    if (!note) return;
+    const idx = note.blocks.findIndex((b) => b.id === block.id);
+    if (idx === -1) return;
+
+    const pos = textarea.selectionStart;
+    const before = block.text.slice(0, pos);
+    const after = block.text.slice(textarea.selectionEnd);
+
+    // Empty todo/bullet/quote -> convert back to paragraph on Enter (like Notion)
+    if (
+      (block.type === 'todo' || block.type === 'bullet' || block.type === 'quote') &&
+      block.text.trim() === ''
+    ) {
+      store.pushHistory(true);
+      block.type = 'paragraph';
+      delete block.checked;
+      store.scheduleAutoSave('문단 전환');
+      this.renderBlocks();
+      this.focusBlock(block.id, 0);
+      return;
+    }
+
+    store.pushHistory(true);
+    block.text = before;
+
+    // Continue todo or bullet automatically; headings/quote/callout drop to paragraph
+    const nextType =
+      block.type === 'todo' || block.type === 'bullet' ? block.type : 'paragraph';
+    const nextBlock = createBlock(nextType, { text: after });
+    note.blocks.splice(idx + 1, 0, nextBlock);
+
+    store.scheduleAutoSave('줄바꿈');
+    this.renderBlocks();
+    this.focusBlock(nextBlock.id, 0);
+    this.renderFooterStats();
+  }
+
+  handleBlockBackspaceAtStart(block, index, e) {
+    const note = store.getActiveNote();
+    if (!note) return;
+
+    // First downgrade styled block to paragraph
+    if (block.type !== 'paragraph') {
+      e.preventDefault();
+      store.pushHistory(true);
+      block.type = 'paragraph';
+      delete block.checked;
+      delete block.emoji;
+      store.scheduleAutoSave('문단 전환');
+      this.renderBlocks();
+      this.focusBlock(block.id, 0);
+      this.renderFooterStats();
+      return;
+    }
+
+    if (index === 0) return;
+    const prev = note.blocks[index - 1];
+    e.preventDefault();
+    store.pushHistory(true);
+
+    if (prev.type === 'divider' || prev.type === 'image') {
+      if (block.text === '') {
+        note.blocks.splice(index, 1);
+        store.scheduleAutoSave('빈 블록 삭제');
+        this.renderBlocks();
+        const prevText = this.findAdjacentTextBlock(index, -1);
+        if (prevText) this.focusBlock(prevText.id, (prevText.text || '').length);
+      } else {
+        note.blocks.splice(index - 1, 1);
+        store.scheduleAutoSave('이전 블록 삭제');
+        this.renderBlocks();
+        this.focusBlock(block.id, 0);
+      }
+      return;
+    }
+
+    // Merge into previous text block
+    const caretPos = (prev.text || '').length;
+    prev.text = (prev.text || '') + (block.text || '');
+    note.blocks.splice(index, 1);
+    store.scheduleAutoSave('블록 병합');
+    this.renderBlocks();
+    this.focusBlock(prev.id, caretPos);
+    this.renderFooterStats();
+  }
+
+  findAdjacentTextBlock(startIndex, dir) {
+    const note = store.getActiveNote();
+    if (!note) return null;
+    for (let i = startIndex + dir; i >= 0 && i < note.blocks.length; i += dir) {
+      const b = note.blocks[i];
+      if (b.type !== 'divider' && b.type !== 'image') return b;
+    }
+    return null;
+  }
+
+  /* ==================== TOOLBAR & PROGRAMMATIC BLOCK OPS ==================== */
+
+  getFocusedBlock() {
+    const note = store.getActiveNote();
+    if (!note) return null;
+    return note.blocks.find((b) => b.id === this.focusedBlockId) || null;
+  }
+
+  setFocusedBlock(blockId) {
+    if (this.focusedBlockId === blockId) return;
+    this.focusedBlockId = blockId;
+    this.el.blocksList.querySelectorAll('.block-row.is-focused').forEach((el) => {
+      el.classList.remove('is-focused');
+    });
+    const activeRow = this.el.blocksList.querySelector(`[data-block-id="${blockId}"]`);
+    if (activeRow) activeRow.classList.add('is-focused');
+    this.callbacks.onFocusChange?.(this.getFocusedBlock());
+  }
+
+  focusBlock(blockId, caretPos = null) {
+    this.setFocusedBlock(blockId);
+    const textarea = this.el.blocksList.querySelector(`textarea[data-block-id="${blockId}"]`);
+    if (!textarea) return;
+    textarea.focus({ preventScroll: false });
+    if (typeof caretPos === 'number') {
+      const clamped = Math.max(0, Math.min(caretPos, textarea.value.length));
+      textarea.setSelectionRange(clamped, clamped);
+    }
+    textarea.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  /**
+   * Called by bottom toolbar buttons (todo, h2/h3, bullet, quote, callout, divider).
+   * If current block is an empty paragraph, converts it in-place; otherwise toggles or inserts right below.
+   */
+  applyOrInsertBlock(type) {
+    const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+
+    store.pushHistory(true);
+    const curIndex = note.blocks.findIndex((b) => b.id === this.focusedBlockId);
+    const cur = curIndex >= 0 ? note.blocks[curIndex] : null;
+
+    if (type === 'divider') {
+      const div = createBlock('divider');
+      const nextPara = createBlock('paragraph');
+      const insertAt = curIndex >= 0 ? curIndex + 1 : note.blocks.length;
+      note.blocks.splice(insertAt, 0, div, nextPara);
+      store.scheduleAutoSave('구분선 추가');
+      this.renderBlocks();
+      this.focusBlock(nextPara.id, 0);
+      return;
+    }
+
+    // Heading smart toggle: paragraph -> h2 -> h3 -> paragraph
+    if (type === 'heading') {
+      if (cur && cur.type !== 'image' && cur.type !== 'divider') {
+        cur.type = cur.type === 'h2' ? 'h3' : cur.type === 'h3' ? 'paragraph' : 'h2';
+        delete cur.checked;
+        delete cur.emoji;
+        store.scheduleAutoSave('소제목 전환');
+        this.renderBlocks();
+        this.focusBlock(cur.id, (cur.text || '').length);
+        return;
+      }
+      type = 'h2';
+    }
+
+    // If current block is a text block and either empty or toggling same type
+    if (cur && cur.type !== 'image' && cur.type !== 'divider') {
+      if (cur.type === type) {
+        cur.type = 'paragraph';
+        delete cur.checked;
+        delete cur.emoji;
+        store.scheduleAutoSave('문단 전환');
+        this.renderBlocks();
+        this.focusBlock(cur.id, (cur.text || '').length);
+        return;
+      }
+      if ((cur.text || '').trim() === '') {
+        cur.type = type;
+        if (type === 'todo') cur.checked = false;
+        if (type === 'callout') cur.emoji = '💡';
+        store.scheduleAutoSave('블록 전환');
+        this.renderBlocks();
+        this.focusBlock(cur.id, 0);
+        return;
+      }
+    }
+
+    // Otherwise insert new block right after current block (or at end)
+    const newBlock = createBlock(type);
+    const insertAt = curIndex >= 0 ? curIndex + 1 : note.blocks.length;
+    note.blocks.splice(insertAt, 0, newBlock);
+    store.scheduleAutoSave('블록 추가');
+    this.renderBlocks();
+    this.focusBlock(newBlock.id, 0);
+    this.renderFooterStats();
+  }
+
+  moveFocusedBlock(direction) {
+    const note = store.getActiveNote();
+    if (!note || note.trashed || !this.focusedBlockId) return;
+    const idx = note.blocks.findIndex((b) => b.id === this.focusedBlockId);
+    const targetIdx = idx + direction;
+    if (idx === -1 || targetIdx < 0 || targetIdx >= note.blocks.length) return;
+
+    store.pushHistory(true);
+    const [moved] = note.blocks.splice(idx, 1);
+    note.blocks.splice(targetIdx, 0, moved);
+    store.scheduleAutoSave('블록 순서 변경');
+    this.renderBlocks();
+    this.focusBlock(moved.id, (moved.text || '').length);
+  }
+
+  deleteBlock(blockId) {
+    const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+    const idx = note.blocks.findIndex((b) => b.id === blockId);
+    if (idx === -1) return;
+
+    store.pushHistory(true);
+    const [removed] = note.blocks.splice(idx, 1);
+    if (note.blocks.length === 0) {
+      note.blocks.push(createBlock('paragraph'));
+    }
+
+    store.scheduleAutoSave('블록 삭제');
+    this.renderBlocks();
+    this.renderFooterStats();
+
+    if (removed?.type === 'image') {
+      // Delay orphan cleanup slightly or flush & clean
+      setTimeout(() => cleanupOrphanImages().catch(() => {}), 3000);
+      this.callbacks.onToast?.('이미지를 삭제했습니다.');
+    }
+  }
+
+  /* ==================== IMAGE COMPRESSION & INSERTION ==================== */
+
+  async insertImageFiles(fileList) {
+    const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+    const files = Array.from(fileList || []).filter((f) => f && f.type.startsWith('image/'));
+    if (files.length === 0) {
+      this.callbacks.onToast?.('이미지 파일만 첨부할 수 있습니다.');
+      return;
+    }
+
+    this.callbacks.onToast?.(
+      files.length > 1
+        ? `이미지 ${files.length}장 WebP 압축 중…`
+        : '이미지 1080px WebP 압축 중…'
+    );
+
+    store.pushHistory(true);
+    let insertAt = note.blocks.findIndex((b) => b.id === this.focusedBlockId);
+    if (insertAt === -1) {
+      insertAt = note.blocks.length - 1;
+    }
+
+    let totalOrig = 0;
+    let totalComp = 0;
+    let addedCount = 0;
+    let lastAddedId = null;
+
+    for (const file of files) {
+      try {
+        const result = await compressImageToWebP(file, { maxWidth: 1080, quality: 0.82 });
+        const imageId = uid('img');
+
+        await saveImageRecord({
+          id: imageId,
+          noteId: note.id,
+          mimeType: result.mimeType,
+          originalSize: result.originalSize,
+          compressedSize: result.compressedSize,
+          width: result.width,
+          height: result.height,
+          fileName: file.name || '',
+          createdAt: Date.now(),
+          blob: result.blob,
+        });
+
+        // Pre-cache ObjectURL for instant render
+        const url = URL.createObjectURL(result.blob);
+        this.imageUrlCache.set(imageId, url);
+
+        const imgBlock = createBlock('image', {
+          imageId,
+          caption: '',
+          meta: {
+            formatLabel: result.formatLabel,
+            originalSize: result.originalSize,
+            compressedSize: result.compressedSize,
+            savingsPercent: result.savingsPercent,
+            width: result.width,
+            height: result.height,
+          },
+        });
+
+        insertAt += 1;
+        note.blocks.splice(insertAt, 0, imgBlock);
+        lastAddedId = imgBlock.id;
+        totalOrig += result.originalSize;
+        totalComp += result.compressedSize;
+        addedCount++;
+      } catch (err) {
+        console.error('Image insert failed:', err);
+        this.callbacks.onToast?.('일부 이미지 압축에 실패했습니다.');
+      }
+    }
+
+    if (addedCount > 0) {
+      // Ensure there is a trailing paragraph below if image was added at the very end
+      if (insertAt === note.blocks.length - 1) {
+        note.blocks.push(createBlock('paragraph'));
+      }
+      await store.flushSave('이미지 첨부 즉시 저장');
+      this.renderBlocks();
+      this.renderFooterStats();
+
+      const savedPct =
+        totalOrig > 0 ? Math.max(0, Math.round(((totalOrig - totalComp) / totalOrig) * 100)) : 0;
+      this.callbacks.onToast?.(
+        `사진 ${addedCount}장 저장 완료 · ${formatBytes(totalOrig)} → ${formatBytes(totalComp)}${savedPct > 0 ? ` (-${savedPct}%)` : ''}`
+      );
+
+      if (lastAddedId) {
+        const card = this.el.blocksList.querySelector(`[data-block-id="${lastAddedId}"]`);
+        card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }
+
+  /* ==================== SLASH MENU ==================== */
+
+  openSlashMenu(blockId, anchorEl, query = '') {
+    const q = query.toLowerCase();
+    const filtered = SLASH_ITEMS.filter(
+      (item) =>
+        !q ||
+        item.label.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q) ||
+        item.type.includes(q)
+    );
+
+    if (filtered.length === 0) {
+      this.closeSlashMenu();
+      return;
+    }
+
+    this.slashState = {
+      open: true,
+      blockId,
+      query,
+      selectedIndex: 0,
+      items: filtered,
+    };
+
+    this.renderSlashMenu();
+
+    const menu = this.el.slashMenu;
+    menu.hidden = false;
+
+    const rect = anchorEl.getBoundingClientRect();
+    const menuHeight = Math.min(310, filtered.length * 48 + 16);
+    const spaceBelow = window.innerHeight - rect.bottom - 72;
+    const top =
+      spaceBelow >= menuHeight
+        ? rect.bottom + 6
+        : Math.max(56, rect.top - menuHeight - 6);
+    const left = Math.min(Math.max(12, rect.left), window.innerWidth - 272);
+
+    menu.style.top = `${top}px`;
+    menu.style.left = `${left}px`;
+  }
+
+  renderSlashMenu() {
+    const menu = this.el.slashMenu;
+    menu.innerHTML = `<div class="slash-menu-header">블록 삽입</div>`;
+    this.slashState.items.forEach((item, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `slash-item ${idx === this.slashState.selectedIndex ? 'is-selected' : ''}`;
+      btn.innerHTML = `
+        <span class="slash-item-icon">${item.icon}</span>
+        <span class="slash-item-body">
+          <span class="slash-item-label">${item.label}</span>
+          <span class="slash-item-desc">${item.desc}</span>
+        </span>
+      `;
+      btn.addEventListener('mousedown', (e) => {
+        e.preventDefault(); // preserve focus smoothly
+        this.slashState.selectedIndex = idx;
+        this.confirmSlashSelection();
+      });
+      menu.appendChild(btn);
+    });
+  }
+
+  moveSlashSelection(delta) {
+    const len = this.slashState.items.length;
+    if (!len) return;
+    this.slashState.selectedIndex = (this.slashState.selectedIndex + delta + len) % len;
+    this.renderSlashMenu();
+  }
+
+  confirmSlashSelection() {
+    const item = this.slashState.items[this.slashState.selectedIndex];
+    const blockId = this.slashState.blockId;
+    this.closeSlashMenu();
+    if (!item || !blockId) return;
+
+    const note = store.getActiveNote();
+    if (!note) return;
+    const idx = note.blocks.findIndex((b) => b.id === blockId);
+    if (idx === -1) return;
+
+    store.pushHistory(true);
+    const block = note.blocks[idx];
+
+    if (item.type === 'image') {
+      block.text = '';
+      this.renderBlocks();
+      this.focusedBlockId = block.id;
+      this.callbacks.onRequestAlbumImage?.();
+      return;
+    }
+
+    if (item.type === 'divider') {
+      block.type = 'divider';
+      block.text = '';
+      const nextPara = createBlock('paragraph');
+      note.blocks.splice(idx + 1, 0, nextPara);
+      store.scheduleAutoSave('구분선 삽입');
+      this.renderBlocks();
+      this.focusBlock(nextPara.id, 0);
+      return;
+    }
+
+    block.type = item.type;
+    block.text = '';
+    if (item.type === 'todo') block.checked = false;
+    if (item.type === 'callout') block.emoji = '💡';
+    store.scheduleAutoSave('블록 변경');
+    this.renderBlocks();
+    this.focusBlock(block.id, 0);
+  }
+
+  closeSlashMenu() {
+    if (!this.slashState.open) return;
+    this.slashState.open = false;
+    this.el.slashMenu.hidden = true;
+  }
+
+  /* ==================== ICON & COVER PICKER ==================== */
+
+  toggleIconPopover() {
+    const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+    const pop = this.el.iconPopover;
+    if (!pop.hidden) {
+      pop.hidden = true;
+      return;
+    }
+    pop.innerHTML = '';
+    for (const emoji of PAGE_ICONS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `icon-pick-btn ${note.icon === emoji ? 'is-active' : ''}`;
+      btn.textContent = emoji;
+      btn.addEventListener('click', () => {
+        store.updateActiveMeta({ icon: emoji });
+        pop.hidden = true;
+      });
+      pop.appendChild(btn);
+    }
+    pop.hidden = false;
+  }
+
+  cycleCover() {
+    const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+    const curIdx = COVER_PRESETS.findIndex((c) => c.id === (note.cover || ''));
+    const next = COVER_PRESETS[(curIdx + 1) % COVER_PRESETS.length];
+    store.updateActiveMeta({ cover: next.id });
+    this.callbacks.onToast?.(
+      next.id ? `커버 스타일: ${next.label}` : '커버를 숨겼습니다.'
+    );
+  }
+
+  /* ==================== LIGHTBOX ==================== */
+
+  openLightbox(url, block) {
+    this.el.lightboxImg.src = url;
+    const meta = block.meta || {};
+    const infoParts = [];
+    if (block.caption) infoParts.push(block.caption);
+    if (meta.width && meta.height) infoParts.push(`${meta.width}×${meta.height}`);
+    if (meta.originalSize && meta.compressedSize) {
+      infoParts.push(
+        `${meta.formatLabel || 'WebP'} ${formatBytes(meta.originalSize)} → ${formatBytes(meta.compressedSize)} (-${meta.savingsPercent || 0}%)`
+      );
+    }
+    this.el.lightboxInfo.textContent = infoParts.join(' · ') || '첨부 이미지';
+    this.el.lightbox.hidden = false;
+  }
+
+  closeLightbox() {
+    if (this.el.lightbox.hidden) return;
+    this.el.lightbox.hidden = true;
+    this.el.lightboxImg.src = '';
+  }
+
+  autoResizeTextarea(ta) {
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${ta.scrollHeight}px`;
+  }
+}

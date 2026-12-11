@@ -1,0 +1,661 @@
+/**
+ * State management, 3-layer auto-save, Undo/Redo, and sample notes for LiteMemo.
+ *
+ * Auto-save layers:
+ * 1) 0.7s (700ms) debounce after typing/editing stops
+ * 2) 30s periodic safety save while dirty
+ * 3) Instant flush on visibilitychange (hidden), pagehide, beforeunload, or note switch
+ */
+
+import {
+  getAllNotes,
+  saveNote,
+  deleteNotePermanent,
+  cleanupOrphanImages,
+  getStorageStats,
+} from './db.js';
+
+export const AUTOSAVE_DEBOUNCE_MS = 700;
+export const SAFETY_INTERVAL_MS = 30000;
+const MAX_HISTORY = 40;
+
+export function uid(prefix = 'id') {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function createBlock(type = 'paragraph', extra = {}) {
+  const base = {
+    id: uid('blk'),
+    type,
+    text: '',
+  };
+  if (type === 'todo') {
+    base.checked = false;
+  } else if (type === 'callout') {
+    base.emoji = extra.emoji || '💡';
+  } else if (type === 'image') {
+    base.imageId = '';
+    base.caption = '';
+    base.meta = null;
+  }
+  return { ...base, ...extra, id: extra.id || base.id };
+}
+
+export function createEmptyNote(overrides = {}) {
+  const now = Date.now();
+  return {
+    id: uid('note'),
+    title: '',
+    icon: '📝',
+    cover: '',
+    tags: [],
+    pinned: false,
+    trashed: false,
+    blocks: [createBlock('paragraph')],
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function createSampleNotes() {
+  const now = Date.now();
+  const sample1 = {
+    id: 'note_welcome_sample',
+    title: '라이트메모 시작하기',
+    icon: '✦',
+    cover: 'warm-paper',
+    tags: ['가이드', '아이디어'],
+    pinned: true,
+    trashed: false,
+    createdAt: now - 1000 * 60 * 12,
+    updatedAt: now - 1000 * 60 * 2,
+    blocks: [
+      createBlock('callout', {
+        emoji: '📸',
+        text: '하단 툴바의 [사진] 또는 [카메라] 버튼으로 이미지를 넣어 보세요. 가로 1080px WebP로 자동 압축되어 IndexedDB에 본문과 분리 저장되고, 용량 절감 배지가 바로 표시됩니다.',
+      }),
+      createBlock('h2', { text: '한 번의 탭으로 쓰는 가벼운 노션 블록' }),
+      createBlock('paragraph', {
+        text: '타이핑을 멈추면 0.7초 뒤 자동 저장되며, 30초 주기 안전 저장과 화면 전환 시 즉시 저장이 함께 작동합니다. 줄 맨 앞에서 / 를 입력하면 블록 메뉴도 바로 열립니다.',
+      }),
+      createBlock('h3', { text: '오늘 해볼 체크리스트' }),
+      createBlock('todo', {
+        checked: true,
+        text: '모바일 키보드 상단 툴바에서 체크박스·소제목·인용 추가하기',
+      }),
+      createBlock('todo', {
+        checked: false,
+        text: '하단 [사진] 버튼으로 이미지 첨부하고 WebP 절감 배지 확인하기',
+      }),
+      createBlock('todo', {
+        checked: false,
+        text: '좌측 상단 목록을 열어 태그 필터와 JSON 백업·복원 살펴보기',
+      }),
+      createBlock('divider'),
+      createBlock('h3', { text: '빠른 마크다운 단축 입력' }),
+      createBlock('bullet', { text: '## + 스페이스 → 소제목 / ### + 스페이스 → 작은 제목' }),
+      createBlock('bullet', { text: '[] + 스페이스 → 할일 체크박스 / - + 스페이스 → 목록' }),
+      createBlock('bullet', { text: '> + 스페이스 → 인용문 / ! + 스페이스 → 콜아웃 / --- → 구분선' }),
+      createBlock('quote', {
+        text: '가볍게 열고, 빠르게 적고, 안전하게 보관하는 나만의 모바일 워크스페이스.',
+      }),
+    ],
+  };
+
+  const sample2 = {
+    id: 'note_daily_ideas',
+    title: '주간 아이디어 & 장보기 메모',
+    icon: '🌿',
+    cover: 'sage-mist',
+    tags: ['일상', '업무'],
+    pinned: false,
+    trashed: false,
+    createdAt: now - 1000 * 60 * 60 * 5,
+    updatedAt: now - 1000 * 60 * 40,
+    blocks: [
+      createBlock('h2', { text: '이번 주 정리할 것' }),
+      createBlock('todo', { checked: false, text: '회의 화이트보드 사진 찍어 바로 압축 기록하기' }),
+      createBlock('todo', { checked: true, text: '핵심 태그(#업무, #일상)로 메모 분류해 두기' }),
+      createBlock('todo', { checked: false, text: '주말 전 JSON 전체 백업 파일 내려받기' }),
+      createBlock('h3', { text: '짧은 메모' }),
+      createBlock('paragraph', {
+        text: '이미지는 본문 JSON과 분리된 IndexedDB 이미지 저장소에 들어가기 때문에 메모가 쌓여도 목록 전환과 검색이 빠르게 유지됩니다.',
+      }),
+    ],
+  };
+
+  return [sample1, sample2];
+}
+
+export function noteToMarkdown(note) {
+  const lines = [];
+  const title = (note.title || '제목 없음').trim();
+  lines.push(`# ${note.icon ? `${note.icon} ` : ''}${title}`);
+  if (note.tags && note.tags.length > 0) {
+    lines.push('');
+    lines.push(note.tags.map((t) => `#${t}`).join(' '));
+  }
+  lines.push('');
+
+  for (const block of note.blocks || []) {
+    switch (block.type) {
+      case 'h1':
+        lines.push(`# ${block.text}`);
+        break;
+      case 'h2':
+        lines.push(`## ${block.text}`);
+        break;
+      case 'h3':
+        lines.push(`### ${block.text}`);
+        break;
+      case 'todo':
+        lines.push(`- [${block.checked ? 'x' : ' '}] ${block.text}`);
+        break;
+      case 'bullet':
+        lines.push(`- ${block.text}`);
+        break;
+      case 'quote':
+        lines.push(`> ${block.text}`);
+        break;
+      case 'callout':
+        lines.push(`> ${block.emoji || '💡'} ${block.text}`);
+        break;
+      case 'divider':
+        lines.push('---');
+        break;
+      case 'image': {
+        const cap = block.caption ? block.caption.trim() : '첨부 이미지';
+        lines.push(`![${cap}](litememo-image://${block.imageId || 'local'})`);
+        break;
+      }
+      default:
+        lines.push(block.text || '');
+        break;
+    }
+  }
+
+  return lines.join('\n').trim() + '\n';
+}
+
+export function extractNotePreview(note) {
+  if (!note || !Array.isArray(note.blocks)) return '내용 없음';
+  for (const b of note.blocks) {
+    if (b.type === 'image') continue;
+    const text = (b.text || '').trim();
+    if (text) return text;
+  }
+  const hasImg = note.blocks.some((b) => b.type === 'image');
+  return hasImg ? '📷 이미지 메모' : '빈 메모';
+}
+
+export function countChecklistStats(note) {
+  let total = 0;
+  let done = 0;
+  let chars = (note?.title || '').length;
+  let images = 0;
+  for (const b of note?.blocks || []) {
+    if (b.type === 'todo') {
+      total++;
+      if (b.checked) done++;
+    }
+    if (b.type === 'image') {
+      images++;
+      chars += (b.caption || '').length;
+    } else if (typeof b.text === 'string') {
+      chars += b.text.length;
+    }
+  }
+  return { total, done, chars, images };
+}
+
+class LiteMemoStore {
+  constructor() {
+    this.notes = [];
+    this.activeNoteId = null;
+    this.filterTag = null; // null | '__pinned__' | '__trash__' | tagName
+    this.searchQuery = '';
+    this.saveStatus = 'saved'; // 'saved' | 'pending' | 'saving' | 'error'
+    this.lastSavedAt = Date.now();
+    this.lastSaveReason = '';
+    this.dirty = false;
+    this.debounceTimer = null;
+    this.safetyTimer = null;
+    this.listeners = new Set();
+
+    // Undo / Redo per active note
+    this.undoStack = [];
+    this.redoStack = [];
+    this.lastHistoryPushAt = 0;
+  }
+
+  subscribe(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  emit(event = 'change') {
+    for (const fn of this.listeners) {
+      try {
+        fn(event, this);
+      } catch (err) {
+        console.error('Store listener error:', err);
+      }
+    }
+  }
+
+  async init() {
+    let notes = await getAllNotes();
+    if (notes.length === 0) {
+      const samples = createSampleNotes();
+      for (const s of samples) {
+        await saveNote(s);
+      }
+      notes = await getAllNotes();
+    }
+
+    this.notes = notes;
+    const firstActive = this.notes.find((n) => !n.trashed) || this.notes[0];
+    this.activeNoteId = firstActive ? firstActive.id : null;
+    this.resetHistory();
+    this.startSafetyTimer();
+    this.bindLifecycleFlush();
+    this.emit('init');
+  }
+
+  startSafetyTimer() {
+    if (this.safetyTimer) clearInterval(this.safetyTimer);
+    this.safetyTimer = setInterval(() => {
+      if (this.dirty) {
+        this.flushSave('30초 안전 저장');
+      }
+    }, SAFETY_INTERVAL_MS);
+  }
+
+  bindLifecycleFlush() {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && this.dirty) {
+        this.flushSave('화면 전환 즉시 저장');
+      }
+    });
+
+    window.addEventListener('pagehide', () => {
+      if (this.dirty) {
+        this.flushSave('페이지 종료 저장');
+      }
+    });
+
+    window.addEventListener('beforeunload', () => {
+      if (this.dirty) {
+        this.flushSave('종료 전 저장');
+      }
+    });
+  }
+
+  getActiveNote() {
+    return this.notes.find((n) => n.id === this.activeNoteId) || null;
+  }
+
+  sortNotes() {
+    this.notes.sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+  }
+
+  getAllTagsWithCounts() {
+    const counts = new Map();
+    for (const n of this.notes) {
+      if (n.trashed) continue;
+      for (const tag of n.tags || []) {
+        counts.set(tag, (counts.get(tag) || 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ko'));
+  }
+
+  getFilteredNotes() {
+    const q = this.searchQuery.trim().toLowerCase();
+    return this.notes.filter((note) => {
+      if (this.filterTag === '__trash__') {
+        if (!note.trashed) return false;
+      } else {
+        if (note.trashed) return false;
+        if (this.filterTag === '__pinned__' && !note.pinned) return false;
+        if (
+          this.filterTag &&
+          this.filterTag !== '__pinned__' &&
+          !(note.tags || []).includes(this.filterTag)
+        ) {
+          return false;
+        }
+      }
+
+      if (!q) return true;
+      const inTitle = (note.title || '').toLowerCase().includes(q);
+      const inTags = (note.tags || []).some((t) => t.toLowerCase().includes(q));
+      const inBlocks = (note.blocks || []).some(
+        (b) =>
+          (b.text && b.text.toLowerCase().includes(q)) ||
+          (b.caption && b.caption.toLowerCase().includes(q))
+      );
+      return inTitle || inTags || inBlocks;
+    });
+  }
+
+  /* ==================== HISTORY (UNDO / REDO) ==================== */
+
+  cloneNoteSnapshot(note) {
+    return JSON.parse(JSON.stringify(note));
+  }
+
+  resetHistory() {
+    this.undoStack = [];
+    this.redoStack = [];
+    this.lastHistoryPushAt = 0;
+  }
+
+  pushHistory(force = false) {
+    const note = this.getActiveNote();
+    if (!note) return;
+    const now = Date.now();
+    if (!force && now - this.lastHistoryPushAt < 1100 && this.undoStack.length > 0) {
+      return;
+    }
+    this.undoStack.push(this.cloneNoteSnapshot(note));
+    if (this.undoStack.length > MAX_HISTORY) {
+      this.undoStack.shift();
+    }
+    this.redoStack = [];
+    this.lastHistoryPushAt = now;
+  }
+
+  canUndo() {
+    return this.undoStack.length > 0;
+  }
+
+  canRedo() {
+    return this.redoStack.length > 0;
+  }
+
+  undo() {
+    if (!this.canUndo()) return false;
+    const current = this.getActiveNote();
+    if (!current) return false;
+
+    this.redoStack.push(this.cloneNoteSnapshot(current));
+    const previous = this.undoStack.pop();
+    const idx = this.notes.findIndex((n) => n.id === current.id);
+    if (idx !== -1) {
+      this.notes[idx] = { ...previous, updatedAt: Date.now() };
+      this.scheduleAutoSave('실행 취소');
+      this.emit('note-replaced');
+      return true;
+    }
+    return false;
+  }
+
+  redo() {
+    if (!this.canRedo()) return false;
+    const current = this.getActiveNote();
+    if (!current) return false;
+
+    this.undoStack.push(this.cloneNoteSnapshot(current));
+    const next = this.redoStack.pop();
+    const idx = this.notes.findIndex((n) => n.id === current.id);
+    if (idx !== -1) {
+      this.notes[idx] = { ...next, updatedAt: Date.now() };
+      this.scheduleAutoSave('다시 실행');
+      this.emit('note-replaced');
+      return true;
+    }
+    return false;
+  }
+
+  /* ==================== AUTO-SAVE PIPELINE ==================== */
+
+  scheduleAutoSave(reason = '자동 저장') {
+    const note = this.getActiveNote();
+    if (!note) return;
+
+    note.updatedAt = Date.now();
+    this.dirty = true;
+    this.saveStatus = 'pending';
+    this.lastSaveReason = reason;
+    this.sortNotes();
+    this.emit('save-status');
+    this.emit('list-update');
+
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    this.debounceTimer = setTimeout(() => {
+      this.flushSave(reason);
+    }, AUTOSAVE_DEBOUNCE_MS);
+  }
+
+  async flushSave(reason = '즉시 저장') {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    const note = this.getActiveNote();
+    if (!note) return;
+
+    this.saveStatus = 'saving';
+    this.emit('save-status');
+
+    try {
+      await saveNote(note);
+      this.dirty = false;
+      this.saveStatus = 'saved';
+      this.lastSavedAt = Date.now();
+      this.lastSaveReason = reason;
+      this.emit('save-status');
+    } catch (err) {
+      console.error('Failed to save note:', err);
+      this.saveStatus = 'error';
+      this.emit('save-status');
+    }
+  }
+
+  /* ==================== NOTE CRUD ==================== */
+
+  async selectNote(noteId) {
+    if (noteId === this.activeNoteId) return;
+    if (this.dirty) {
+      await this.flushSave('메모 전환 즉시 저장');
+    }
+    this.activeNoteId = noteId;
+    this.resetHistory();
+    this.emit('active-note-changed');
+  }
+
+  async createNote(overrides = {}) {
+    if (this.dirty) {
+      await this.flushSave('새 메모 작성 전 저장');
+    }
+    const initialTags =
+      this.filterTag && !this.filterTag.startsWith('__') ? [this.filterTag] : [];
+    const note = createEmptyNote({
+      tags: initialTags,
+      ...overrides,
+    });
+    this.notes.unshift(note);
+    this.sortNotes();
+    this.activeNoteId = note.id;
+    this.resetHistory();
+    await saveNote(note);
+    this.dirty = false;
+    this.saveStatus = 'saved';
+    this.lastSavedAt = Date.now();
+    this.lastSaveReason = '새 메모 생성';
+    this.emit('active-note-changed');
+    this.emit('list-update');
+    this.emit('save-status');
+    return note;
+  }
+
+  async duplicateActiveNote() {
+    const src = this.getActiveNote();
+    if (!src) return null;
+    if (this.dirty) await this.flushSave('복제 전 저장');
+    const copy = this.cloneNoteSnapshot(src);
+    const now = Date.now();
+    copy.id = uid('note');
+    copy.title = src.title ? `${src.title} (사본)` : '사본 메모';
+    copy.pinned = false;
+    copy.trashed = false;
+    copy.createdAt = now;
+    copy.updatedAt = now;
+    copy.blocks = copy.blocks.map((b) => ({ ...b, id: uid('blk') }));
+    this.notes.unshift(copy);
+    this.sortNotes();
+    this.activeNoteId = copy.id;
+    this.resetHistory();
+    await saveNote(copy);
+    this.emit('active-note-changed');
+    this.emit('list-update');
+    return copy;
+  }
+
+  async togglePin(noteId = this.activeNoteId) {
+    const note = this.notes.find((n) => n.id === noteId);
+    if (!note) return;
+    note.pinned = !note.pinned;
+    note.updatedAt = Date.now();
+    this.sortNotes();
+    await saveNote(note);
+    this.emit('list-update');
+    this.emit('meta-update');
+  }
+
+  async moveToTrash(noteId = this.activeNoteId) {
+    const note = this.notes.find((n) => n.id === noteId);
+    if (!note) return;
+    note.trashed = true;
+    note.pinned = false;
+    note.updatedAt = Date.now();
+    await saveNote(note);
+
+    if (this.activeNoteId === noteId) {
+      const next = this.notes.find((n) => !n.trashed);
+      if (next) {
+        this.activeNoteId = next.id;
+      } else {
+        const created = createEmptyNote();
+        this.notes.unshift(created);
+        await saveNote(created);
+        this.activeNoteId = created.id;
+      }
+      this.resetHistory();
+    }
+    this.emit('active-note-changed');
+    this.emit('list-update');
+  }
+
+  async restoreFromTrash(noteId) {
+    const note = this.notes.find((n) => n.id === noteId);
+    if (!note) return;
+    note.trashed = false;
+    note.updatedAt = Date.now();
+    this.sortNotes();
+    await saveNote(note);
+    this.emit('list-update');
+    this.emit('meta-update');
+  }
+
+  async deletePermanently(noteId) {
+    await deleteNotePermanent(noteId);
+    this.notes = this.notes.filter((n) => n.id !== noteId);
+    await cleanupOrphanImages();
+
+    if (this.activeNoteId === noteId) {
+      const next = this.notes.find((n) => !n.trashed) || this.notes[0];
+      if (next) {
+        this.activeNoteId = next.id;
+      } else {
+        const created = createEmptyNote();
+        this.notes.unshift(created);
+        await saveNote(created);
+        this.activeNoteId = created.id;
+      }
+      this.resetHistory();
+    }
+    this.emit('active-note-changed');
+    this.emit('list-update');
+  }
+
+  async reloadFromDB() {
+    const notes = await getAllNotes();
+    this.notes = notes;
+    if (!this.notes.some((n) => n.id === this.activeNoteId)) {
+      const first = this.notes.find((n) => !n.trashed) || this.notes[0];
+      if (first) {
+        this.activeNoteId = first.id;
+      } else {
+        const created = createEmptyNote();
+        this.notes.unshift(created);
+        await saveNote(created);
+        this.activeNoteId = created.id;
+      }
+    }
+    this.resetHistory();
+    this.dirty = false;
+    this.saveStatus = 'saved';
+    this.emit('active-note-changed');
+    this.emit('list-update');
+    this.emit('save-status');
+  }
+
+  setFilterTag(tag) {
+    this.filterTag = tag;
+    this.emit('list-update');
+  }
+
+  setSearchQuery(query) {
+    this.searchQuery = query;
+    this.emit('list-update');
+  }
+
+  addTagToActive(rawTag) {
+    const note = this.getActiveNote();
+    if (!note) return false;
+    const cleaned = rawTag.replace(/^#+/, '').trim().slice(0, 24);
+    if (!cleaned) return false;
+    if (!Array.isArray(note.tags)) note.tags = [];
+    if (note.tags.includes(cleaned)) return false;
+    this.pushHistory(true);
+    note.tags.push(cleaned);
+    this.scheduleAutoSave('태그 추가');
+    this.emit('meta-update');
+    return true;
+  }
+
+  removeTagFromActive(tag) {
+    const note = this.getActiveNote();
+    if (!note || !Array.isArray(note.tags)) return;
+    this.pushHistory(true);
+    note.tags = note.tags.filter((t) => t !== tag);
+    this.scheduleAutoSave('태그 제거');
+    this.emit('meta-update');
+  }
+
+  updateActiveMeta(patch) {
+    const note = this.getActiveNote();
+    if (!note) return;
+    this.pushHistory(true);
+    Object.assign(note, patch);
+    this.scheduleAutoSave('메모 속성 변경');
+    this.emit('meta-update');
+  }
+
+  async getStats() {
+    return getStorageStats();
+  }
+}
+
+export const store = new LiteMemoStore();

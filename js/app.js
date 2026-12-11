@@ -1,0 +1,312 @@
+/**
+ * LiteMemo (라이트메모) Main Application Bootstrap
+ */
+
+import { store, noteToMarkdown } from './store.js';
+import { BlockEditor } from './editor.js';
+import { KeyboardToolbar } from './toolbar.js';
+import { SidebarDrawer } from './sidebar.js';
+
+const THEME_KEY = 'litememo_theme';
+
+let toastTimer = null;
+function showToast(message) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = message;
+  el.classList.add('is-visible');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.classList.remove('is-visible');
+  }, 2800);
+}
+
+function initTheme() {
+  const saved = localStorage.getItem(THEME_KEY);
+  const prefersDark =
+    window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const theme = saved || (prefersDark ? 'dark' : 'light');
+  applyTheme(theme);
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const btn = document.getElementById('themeToggleBtn');
+  if (btn) {
+    btn.textContent = theme === 'dark' ? '라이트 모드' : '다크 모드';
+  }
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute('content', theme === 'dark' ? '#191919' : '#ffffff');
+  }
+}
+
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  localStorage.setItem(THEME_KEY, next);
+  applyTheme(next);
+  showToast(next === 'dark' ? '다크 모드로 전환했습니다.' : '라이트 모드로 전환했습니다.');
+}
+
+function updateSaveIndicator() {
+  const dot = document.getElementById('saveDot');
+  const label = document.getElementById('saveStatusText');
+  if (!dot || !label) return;
+
+  dot.dataset.status = store.saveStatus;
+  switch (store.saveStatus) {
+    case 'pending':
+      label.textContent = '입력 중…';
+      break;
+    case 'saving':
+      label.textContent = '저장 중…';
+      break;
+    case 'error':
+      label.textContent = '저장 오류';
+      break;
+    default: {
+      const reason = store.lastSaveReason;
+      if (reason && reason.includes('30초')) {
+        label.textContent = '안전 저장됨';
+      } else {
+        label.textContent = '저장됨';
+      }
+      break;
+    }
+  }
+}
+
+function updateHeaderPinButton() {
+  const note = store.getActiveNote();
+  const pinBtn = document.getElementById('pinNoteBtn');
+  if (!pinBtn || !note) return;
+  pinBtn.classList.toggle('is-pinned', Boolean(note.pinned));
+  pinBtn.title = note.pinned ? '상단 고정 해제' : '메모 상단 고정';
+  pinBtn.setAttribute('aria-pressed', String(Boolean(note.pinned)));
+}
+
+function downloadMarkdown(note) {
+  const md = noteToMarkdown(note);
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const safeName = (note.title || 'litememo').replace(/[\\/:*?"<>|]/g, '').trim() || 'litememo';
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${safeName}.md`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast('Markdown(.md) 파일로 내보냈습니다.');
+}
+
+async function bootstrap() {
+  initTheme();
+
+  const editor = new BlockEditor(
+    {
+      scrollContainer: document.getElementById('editorScroll'),
+      coverStrip: document.getElementById('coverStrip'),
+      trashBanner: document.getElementById('trashBanner'),
+      trashRestoreBtn: document.getElementById('trashRestoreBtn'),
+      trashDeleteBtn: document.getElementById('trashDeleteBtn'),
+      editorBody: document.getElementById('editorBody'),
+      iconBtn: document.getElementById('pageIconBtn'),
+      iconPopover: document.getElementById('iconPopover'),
+      coverBtn: document.getElementById('coverCycleBtn'),
+      titleInput: document.getElementById('noteTitleInput'),
+      tagsList: document.getElementById('noteTagsList'),
+      tagInput: document.getElementById('addTagInput'),
+      blocksList: document.getElementById('blocksList'),
+      editorTail: document.getElementById('editorTail'),
+      footerMeta: document.getElementById('editorFooterMeta'),
+      slashMenu: document.getElementById('slashMenu'),
+      lightbox: document.getElementById('imageLightbox'),
+      lightboxImg: document.getElementById('lightboxImg'),
+      lightboxInfo: document.getElementById('lightboxInfo'),
+      lightboxClose: document.getElementById('lightboxCloseBtn'),
+    },
+    {
+      onToast: showToast,
+      onFocusChange: (block) => toolbar.updateActiveState(block),
+      onRequestAlbumImage: () => toolbar.triggerAlbumPicker(),
+      onTagClick: (tag) => sidebar.filterByTagAndOpen(tag),
+    }
+  );
+
+  const toolbar = new KeyboardToolbar(
+    {
+      toolbar: document.getElementById('keyboardToolbar'),
+      albumInput: document.getElementById('albumFileInput'),
+      cameraInput: document.getElementById('cameraFileInput'),
+    },
+    {
+      onInsertBlock: (type) => editor.applyOrInsertBlock(type),
+      onMoveBlock: (dir) => editor.moveFocusedBlock(dir),
+      onImageFiles: (files) => editor.insertImageFiles(files),
+      onUndo: () => {
+        if (store.undo()) showToast('실행 취소');
+      },
+      onRedo: () => {
+        if (store.redo()) showToast('다시 실행');
+      },
+    }
+  );
+
+  const sidebar = new SidebarDrawer(
+    {
+      drawer: document.getElementById('sidebarDrawer'),
+      backdrop: document.getElementById('sidebarBackdrop'),
+      closeBtn: document.getElementById('sidebarCloseBtn'),
+      newNoteBtn: document.getElementById('sidebarNewNoteBtn'),
+      searchInput: document.getElementById('searchNotesInput'),
+      searchClearBtn: document.getElementById('searchClearBtn'),
+      tagFilters: document.getElementById('tagFilterBar'),
+      noteList: document.getElementById('noteList'),
+      storageStats: document.getElementById('storageStatsText'),
+      backupBtn: document.getElementById('backupJsonBtn'),
+      restoreBtn: document.getElementById('restoreJsonBtn'),
+      restoreInput: document.getElementById('restoreJsonInput'),
+      restoreModal: document.getElementById('restoreModal'),
+      restoreSummary: document.getElementById('restoreModalSummary'),
+      restoreMergeBtn: document.getElementById('restoreMergeBtn'),
+      restoreReplaceBtn: document.getElementById('restoreReplaceBtn'),
+      restoreCancelBtn: document.getElementById('restoreCancelBtn'),
+    },
+    {
+      onToast: showToast,
+      onAfterCreateNote: () => {
+        setTimeout(() => document.getElementById('noteTitleInput')?.focus(), 60);
+      },
+    }
+  );
+
+  // Header controls
+  document.getElementById('openSidebarBtn').addEventListener('click', () => {
+    sidebar.toggle();
+  });
+
+  document.getElementById('quickNewNoteBtn').addEventListener('click', async () => {
+    await store.createNote();
+    showToast('새 메모를 만들었습니다.');
+    setTimeout(() => document.getElementById('noteTitleInput')?.focus(), 60);
+  });
+
+  document.getElementById('pinNoteBtn').addEventListener('click', async () => {
+    const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+    await store.togglePin(note.id);
+    showToast(note.pinned ? '메모를 상단에 고정했습니다.' : '고정을 해제했습니다.');
+  });
+
+  // More menu popover
+  const moreBtn = document.getElementById('moreMenuBtn');
+  const moreMenu = document.getElementById('moreMenuPopover');
+  moreBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    moreMenu.hidden = !moreMenu.hidden;
+  });
+  document.addEventListener('click', (e) => {
+    if (!moreMenu.contains(e.target) && e.target !== moreBtn) {
+      moreMenu.hidden = true;
+    }
+  });
+
+  document.getElementById('themeToggleBtn').addEventListener('click', () => {
+    moreMenu.hidden = true;
+    toggleTheme();
+  });
+
+  document.getElementById('exportMdBtn').addEventListener('click', () => {
+    moreMenu.hidden = true;
+    const note = store.getActiveNote();
+    if (note) downloadMarkdown(note);
+  });
+
+  document.getElementById('duplicateNoteBtn').addEventListener('click', async () => {
+    moreMenu.hidden = true;
+    await store.duplicateActiveNote();
+    showToast('메모를 복제했습니다.');
+  });
+
+  document.getElementById('manualSaveBtn').addEventListener('click', async () => {
+    moreMenu.hidden = true;
+    await store.flushSave('수동 즉시 저장');
+    showToast('IndexedDB에 즉시 저장했습니다.');
+  });
+
+  document.getElementById('trashNoteBtn').addEventListener('click', async () => {
+    moreMenu.hidden = true;
+    const note = store.getActiveNote();
+    if (!note) return;
+    if (note.trashed) {
+      if (!confirm('이 메모를 영구 삭제할까요?')) return;
+      await store.deletePermanently(note.id);
+      showToast('메모를 영구 삭제했습니다.');
+    } else {
+      await store.moveToTrash(note.id);
+      showToast('메모를 휴지통으로 옮겼습니다.');
+    }
+  });
+
+  // Global keyboard shortcuts (Ctrl/Cmd + S, Ctrl/Cmd + Z, Ctrl/Cmd + Shift + Z)
+  document.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod) return;
+    if (e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      store.flushSave('단축키 즉시 저장').then(() => showToast('즉시 저장 완료'));
+    } else if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      // Allow native undo inside focused text inputs only if no block-level undo needed?
+      // Actually intercept only when not inside search/tag input
+      const tag = document.activeElement?.id;
+      if (tag === 'searchNotesInput' || tag === 'addTagInput') return;
+      if (store.canUndo()) {
+        e.preventDefault();
+        store.undo();
+      }
+    } else if ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y') {
+      const tag = document.activeElement?.id;
+      if (tag === 'searchNotesInput' || tag === 'addTagInput') return;
+      if (store.canRedo()) {
+        e.preventDefault();
+        store.redo();
+      }
+    }
+  });
+
+  // Subscribe UI to store events
+  store.subscribe((event) => {
+    if (event === 'init' || event === 'active-note-changed' || event === 'note-replaced') {
+      editor.render();
+      sidebar.render();
+      updateHeaderPinButton();
+      updateSaveIndicator();
+      toolbar.updateActiveState(editor.getFocusedBlock());
+    } else if (event === 'meta-update') {
+      editor.renderMetaOnly();
+      sidebar.render();
+      updateHeaderPinButton();
+    } else if (event === 'list-update') {
+      sidebar.render();
+    } else if (event === 'save-status') {
+      updateSaveIndicator();
+      toolbar.updateActiveState(editor.getFocusedBlock());
+      if (store.saveStatus === 'saved') {
+        sidebar.refreshStorageStats();
+      }
+    }
+  });
+
+  await store.init();
+
+  // Register lightweight offline Service Worker (when served via HTTP/HTTPS)
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+}
+
+bootstrap().catch((err) => {
+  console.error('Failed to bootstrap LiteMemo:', err);
+  showToast('앱 초기화 중 오류가 발생했습니다.');
+});

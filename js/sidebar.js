@@ -1,0 +1,317 @@
+/**
+ * Sidebar / Mobile Drawer for LiteMemo.
+ * Handles note list, real-time search, tag filter chips, trash view,
+ * separated IndexedDB storage metrics, and JSON backup / restore.
+ */
+
+import { store, extractNotePreview, countChecklistStats } from './store.js';
+import { exportBackupJSON, importBackupJSON } from './db.js';
+import { formatBytes } from './imageCompressor.js';
+
+function formatRelativeTime(ts) {
+  if (!ts) return '';
+  const diff = Date.now() - ts;
+  const sec = Math.floor(diff / 1000);
+  if (sec < 45) return '방금';
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}분 전`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}시간 전`;
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}월 ${d.getDate()}일`;
+}
+
+export class SidebarDrawer {
+  constructor(elements, callbacks = {}) {
+    this.el = elements;
+    this.callbacks = callbacks;
+    this.isOpen = false;
+    this.pendingRestorePayload = null;
+    this.bindEvents();
+  }
+
+  bindEvents() {
+    this.el.backdrop.addEventListener('click', () => this.close());
+    this.el.closeBtn.addEventListener('click', () => this.close());
+
+    this.el.newNoteBtn.addEventListener('click', async () => {
+      await store.createNote();
+      this.close();
+      this.callbacks.onAfterCreateNote?.();
+    });
+
+    // Search
+    this.el.searchInput.addEventListener('input', () => {
+      const q = this.el.searchInput.value;
+      this.el.searchClearBtn.hidden = !q;
+      store.setSearchQuery(q);
+    });
+
+    this.el.searchClearBtn.addEventListener('click', () => {
+      this.el.searchInput.value = '';
+      this.el.searchClearBtn.hidden = true;
+      store.setSearchQuery('');
+      this.el.searchInput.focus();
+    });
+
+    // JSON Backup export
+    this.el.backupBtn.addEventListener('click', async () => {
+      try {
+        if (store.dirty) await store.flushSave('백업 전 저장');
+        this.callbacks.onToast?.('JSON 백업 파일 생성 중…');
+        const payload = await exportBackupJSON();
+        const json = JSON.stringify(payload, null, 2);
+        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `litememo-backup-${stamp}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+
+        this.callbacks.onToast?.(
+          `백업 완료 · 메모 ${payload.notes.length}개, 이미지 ${payload.images.length}장`
+        );
+      } catch (err) {
+        console.error(err);
+        this.callbacks.onToast?.('JSON 백업 중 오류가 발생했습니다.');
+      }
+    });
+
+    // JSON Backup restore file picker
+    this.el.restoreBtn.addEventListener('click', () => {
+      this.el.restoreInput.value = '';
+      this.el.restoreInput.click();
+    });
+
+    this.el.restoreInput.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!parsed || !Array.isArray(parsed.notes)) {
+          throw new Error('올바른 라이트메모 백업 파일이 아닙니다.');
+        }
+        this.pendingRestorePayload = parsed;
+        const imgCount = Array.isArray(parsed.images) ? parsed.images.length : 0;
+        this.el.restoreSummary.textContent = `메모 ${parsed.notes.length}개와 압축 이미지 ${imgCount}장이 포함된 백업 파일입니다. 복원 방식을 선택해 주세요.`;
+        this.el.restoreModal.hidden = false;
+      } catch (err) {
+        console.error(err);
+        this.callbacks.onToast?.('JSON 파일을 읽을 수 없습니다. 올바른 백업 파일인지 확인해 주세요.');
+      }
+    });
+
+    // Restore modal buttons
+    this.el.restoreMergeBtn.addEventListener('click', () => this.executeRestore('merge'));
+    this.el.restoreReplaceBtn.addEventListener('click', () => this.executeRestore('replace'));
+    this.el.restoreCancelBtn.addEventListener('click', () => this.closeRestoreModal());
+    this.el.restoreModal.addEventListener('click', (e) => {
+      if (e.target === this.el.restoreModal) this.closeRestoreModal();
+    });
+  }
+
+  closeRestoreModal() {
+    this.el.restoreModal.hidden = true;
+    this.pendingRestorePayload = null;
+  }
+
+  async executeRestore(mode) {
+    if (!this.pendingRestorePayload) return;
+    const payload = this.pendingRestorePayload;
+    this.closeRestoreModal();
+    try {
+      const result = await importBackupJSON(payload, mode);
+      await store.reloadFromDB();
+      this.render();
+      this.callbacks.onToast?.(
+        `복원 완료 (${mode === 'replace' ? '덮어쓰기' : '병합'}) · 메모 ${result.notesCount}개, 이미지 ${result.imagesCount}장`
+      );
+    } catch (err) {
+      console.error(err);
+      this.callbacks.onToast?.('복원 중 오류가 발생했습니다.');
+    }
+  }
+
+  open() {
+    this.isOpen = true;
+    this.el.drawer.classList.add('is-open');
+    this.el.backdrop.hidden = false;
+    requestAnimationFrame(() => this.el.backdrop.classList.add('is-visible'));
+    this.render();
+    this.refreshStorageStats();
+  }
+
+  close() {
+    this.isOpen = false;
+    this.el.drawer.classList.remove('is-open');
+    this.el.backdrop.classList.remove('is-visible');
+    setTimeout(() => {
+      if (!this.isOpen) this.el.backdrop.hidden = true;
+    }, 220);
+  }
+
+  toggle() {
+    if (window.innerWidth >= 960) {
+      const shell = document.querySelector('.app-shell');
+      shell?.classList.toggle('is-desktop-collapsed');
+      return;
+    }
+    if (this.isOpen) this.close();
+    else this.open();
+  }
+
+  filterByTagAndOpen(tag) {
+    store.setFilterTag(tag);
+    if (window.innerWidth < 960) {
+      this.open();
+    } else {
+      this.render();
+    }
+  }
+
+  render() {
+    this.renderTagFilters();
+    this.renderNoteList();
+    this.refreshStorageStats();
+  }
+
+  renderTagFilters() {
+    const wrap = this.el.tagFilters;
+    wrap.innerHTML = '';
+
+    const activeCount = store.notes.filter((n) => !n.trashed).length;
+    const pinnedCount = store.notes.filter((n) => !n.trashed && n.pinned).length;
+    const trashCount = store.notes.filter((n) => n.trashed).length;
+
+    const addChip = (label, value, count, extraClass = '') => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `filter-chip ${extraClass} ${store.filterTag === value ? 'is-active' : ''}`;
+      btn.innerHTML = `<span class="chip-label"></span><span class="chip-count">${count}</span>`;
+      btn.querySelector('.chip-label').textContent = label;
+      btn.addEventListener('click', () => store.setFilterTag(value));
+      wrap.appendChild(btn);
+    };
+
+    addChip('전체', null, activeCount);
+    if (pinnedCount > 0) {
+      addChip('★ 고정', '__pinned__', pinnedCount);
+    }
+
+    const tags = store.getAllTagsWithCounts();
+    for (const t of tags) {
+      addChip(`#${t.name}`, t.name, t.count);
+    }
+
+    if (trashCount > 0 || store.filterTag === '__trash__') {
+      addChip('휴지통', '__trash__', trashCount, 'chip-trash');
+    }
+  }
+
+  renderNoteList() {
+    const list = this.el.noteList;
+    list.innerHTML = '';
+
+    const notes = store.getFilteredNotes();
+    if (notes.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sidebar-empty';
+      if (store.filterTag === '__trash__') {
+        empty.textContent = '휴지통이 비어 있습니다.';
+      } else if (store.searchQuery.trim()) {
+        empty.textContent = '검색 결과가 없습니다.';
+      } else {
+        empty.textContent = '해당 태그의 메모가 없습니다.';
+      }
+      list.appendChild(empty);
+      return;
+    }
+
+    for (const note of notes) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = `note-list-item ${note.id === store.activeNoteId ? 'is-active' : ''}`;
+
+      const stats = countChecklistStats(note);
+      const preview = extractNotePreview(note);
+
+      const headerRow = document.createElement('div');
+      headerRow.className = 'note-item-head';
+
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'note-item-title-wrap';
+      titleWrap.innerHTML = `<span class="note-item-icon"></span><span class="note-item-title"></span>`;
+      titleWrap.querySelector('.note-item-icon').textContent = note.icon || '📝';
+      titleWrap.querySelector('.note-item-title').textContent =
+        (note.title || '').trim() || '제목 없음';
+
+      const timeEl = document.createElement('span');
+      timeEl.className = 'note-item-time';
+      timeEl.textContent = `${note.pinned ? '★ ' : ''}${formatRelativeTime(note.updatedAt)}`;
+
+      headerRow.appendChild(titleWrap);
+      headerRow.appendChild(timeEl);
+
+      const previewEl = document.createElement('div');
+      previewEl.className = 'note-item-preview';
+      previewEl.textContent = preview;
+
+      const metaRow = document.createElement('div');
+      metaRow.className = 'note-item-meta';
+
+      for (const tag of (note.tags || []).slice(0, 3)) {
+        const tEl = document.createElement('span');
+        tEl.className = 'note-item-tag';
+        tEl.textContent = `#${tag}`;
+        metaRow.appendChild(tEl);
+      }
+
+      if (stats.images > 0) {
+        const badge = document.createElement('span');
+        badge.className = 'note-item-badge';
+        badge.textContent = `사진 ${stats.images}`;
+        metaRow.appendChild(badge);
+      }
+      if (stats.total > 0) {
+        const badge = document.createElement('span');
+        badge.className = 'note-item-badge';
+        badge.textContent = `✓ ${stats.done}/${stats.total}`;
+        metaRow.appendChild(badge);
+      }
+
+      item.appendChild(headerRow);
+      item.appendChild(previewEl);
+      if (metaRow.childElementCount > 0) {
+        item.appendChild(metaRow);
+      }
+
+      item.addEventListener('click', async () => {
+        await store.selectNote(note.id);
+        if (window.innerWidth < 960) {
+          this.close();
+        }
+      });
+
+      list.appendChild(item);
+    }
+  }
+
+  async refreshStorageStats() {
+    try {
+      const stats = await store.getStats();
+      const savedText =
+        stats.savedBytes > 0 ? ` · ${formatBytes(stats.savedBytes)} 절감` : '';
+      this.el.storageStats.textContent = `IndexedDB 분리 저장 · 본문 ${formatBytes(stats.notesBytes)} · 이미지 ${stats.imageCount}장 (${formatBytes(stats.imagesBytes)})${savedText}`;
+    } catch {
+      this.el.storageStats.textContent = 'IndexedDB 로컬 저장소 활성';
+    }
+  }
+}
