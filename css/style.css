@@ -439,6 +439,37 @@ button {
   line-height: 1.45;
 }
 
+.storage-persist {
+  position: relative;
+  padding-left: 12px;
+  font-size: 11.2px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.storage-persist::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0.5em;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-placeholder);
+}
+
+.storage-persist[data-state='persisted']::before {
+  background: var(--success-text);
+}
+
+.storage-persist[data-state='evictable'] {
+  color: var(--amber);
+}
+
+.storage-persist[data-state='evictable']::before {
+  background: var(--amber);
+}
+
 .backup-actions {
   display: grid;
   grid-template-columns: 1fr 1fr;

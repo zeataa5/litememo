@@ -7,6 +7,7 @@
 import { store, extractNotePreview, countChecklistStats } from './store.js';
 import { exportBackupJSON, importBackupJSON } from './db.js';
 import { formatBytes } from './imageCompressor.js';
+import { getPersistenceInfo, recordBackup, getLastBackupAt } from './persistence.js';
 
 function formatRelativeTime(ts) {
   if (!ts) return '';
@@ -74,6 +75,8 @@ export class SidebarDrawer {
         a.click();
         a.remove();
         URL.revokeObjectURL(url);
+        recordBackup();
+        this.refreshPersistStatus();
 
         this.callbacks.onToast?.(
           `백업 완료 · 메모 ${payload.notes.length}개, 이미지 ${payload.images.length}장`
@@ -313,5 +316,32 @@ export class SidebarDrawer {
     } catch {
       this.el.storageStats.textContent = 'IndexedDB 로컬 저장소 활성';
     }
+    this.refreshPersistStatus();
+  }
+
+  async refreshPersistStatus() {
+    const el = this.el.persistStatus;
+    if (!el) return;
+    const info = await getPersistenceInfo();
+    let label;
+    if (info.persisted === true) {
+      el.dataset.state = 'persisted';
+      label = '영구 보관됨';
+    } else if (info.persisted === false) {
+      el.dataset.state = 'evictable';
+      label = '브라우저가 지울 수 있음 — 백업 권장';
+    } else {
+      el.dataset.state = 'unknown';
+      label = '보관 상태 확인 불가 — 백업 권장';
+    }
+    const parts = [label];
+    if (info.usage != null && info.quota) {
+      const fmt = (b) =>
+        b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : formatBytes(b);
+      parts.push(`사용 ${fmt(info.usage)} / 한도 ${fmt(info.quota)}`);
+    }
+    const lastBackup = getLastBackupAt();
+    parts.push(lastBackup ? `마지막 백업 ${formatRelativeTime(lastBackup)}` : '백업 기록 없음');
+    el.textContent = parts.join(' · ');
   }
 }

@@ -164,6 +164,7 @@ async function bootstrap() {
       tagFilters: document.getElementById('tagFilterBar'),
       noteList: document.getElementById('noteList'),
       storageStats: document.getElementById('storageStatsText'),
+      persistStatus: document.getElementById('persistStatusText'),
       backupBtn: document.getElementById('backupJsonBtn'),
       restoreBtn: document.getElementById('restoreJsonBtn'),
       restoreInput: document.getElementById('restoreJsonInput'),

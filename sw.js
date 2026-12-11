@@ -1,4 +1,4 @@
-const CACHE_NAME = 'litememo-v2';
+const CACHE_NAME = 'litememo-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -11,6 +11,7 @@ const ASSETS = [
   './js/editor.js',
   './js/toolbar.js',
   './js/sidebar.js',
+  './js/persistence.js',
 ];
 
 self.addEventListener('install', (event) => {
