@@ -11,8 +11,16 @@
  * - Web Crypto PBKDF2-SHA256 + AES-256-GCM encrypted JSON backup/restore
  */
 
-export const MAX_BACKUP_JSON_BYTES = 100 * 1024 * 1024; // 100 MB
-export const MAX_FOLDER_MANIFEST_BYTES = 20 * 1024 * 1024; // 20 MB
+export const MAX_BACKUP_PLAINTEXT_BYTES = 512 * 1024 * 1024; // 512 MB plaintext backup cap
+export const MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES = 128 * 1024 * 1024; // 128 MB plaintext cap for encrypted JSON backup
+export const MAX_ENCRYPTED_BACKUP_CIPHERTEXT_BYTES = MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES + 16; // includes 16-byte GCM auth tag
+export const MAX_ENCRYPTED_BACKUP_FILE_BYTES =
+  Math.ceil((MAX_ENCRYPTED_BACKUP_CIPHERTEXT_BYTES * 4) / 3) + 64 * 1024; // ~171 MB envelope cap
+export const MAX_BACKUP_JSON_BYTES = Math.max(
+  MAX_BACKUP_PLAINTEXT_BYTES,
+  MAX_ENCRYPTED_BACKUP_FILE_BYTES
+); // 512 MB import file-size limit
+export const MAX_FOLDER_MANIFEST_BYTES = 64 * 1024 * 1024; // 64 MB text-only notes.json cap
 export const MAX_INPUT_IMAGE_BYTES = 50 * 1024 * 1024; // 50 MB
 export const MAX_IMAGE_PIXELS = 50000000; // 50M pixels
 export const ENCRYPTED_BACKUP_FORMAT = 'litememo-encrypted-v1';
@@ -373,6 +381,13 @@ export async function encryptBackupText(plainJsonString, password) {
   }
 
   const encoder = new TextEncoder();
+  const plainBytes = encoder.encode(plainJsonString);
+  if (plainBytes.length > MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES) {
+    const mb = Math.round(MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES / (1024 * 1024));
+    throw new Error(
+      `암호화 JSON 백업은 최대 ${mb}MB까지만 지원합니다. 일반 평문 백업 또는 로컬 폴더 자동 백업을 이용해 주세요.`
+    );
+  }
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const aad = encoder.encode(ENCRYPTED_BACKUP_AAD);
@@ -385,7 +400,7 @@ export async function encryptBackupText(plainJsonString, password) {
       additionalData: aad,
     },
     key,
-    encoder.encode(plainJsonString)
+    plainBytes
   );
 
   return {
@@ -441,7 +456,7 @@ export async function decryptBackupEnvelope(envelope, password) {
     salt.length !== 16 ||
     iv.length !== 12 ||
     ciphertext.length <= 16 ||
-    ciphertext.length > MAX_BACKUP_JSON_BYTES + 1024 * 1024
+    ciphertext.length > MAX_ENCRYPTED_BACKUP_CIPHERTEXT_BYTES
   ) {
     throw new Error('비밀번호가 틀렸거나 암호화된 백업 파일이 손상되었습니다.');
   }

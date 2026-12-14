@@ -152,7 +152,8 @@ jobs:
 
           "$APKSIGNER" verify --verbose "$SIGNED_APK"
 
-          if "$AAPT2" dump badging "$SIGNED_APK" | grep -q 'application-debuggable'; then
+          BADGING="$("$AAPT2" dump badging "$SIGNED_APK")"
+          if grep -q 'application-debuggable' <<<"$BADGING"; then
             echo "Error: Release APK must not have application-debuggable set!" >&2
             exit 1
           fi

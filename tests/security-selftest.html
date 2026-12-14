@@ -8,6 +8,10 @@
   <pre id="output">Running LiteMemo security self-tests…</pre>
   <script type="module">
     import {
+      MAX_BACKUP_PLAINTEXT_BYTES,
+      MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES,
+      MAX_ENCRYPTED_BACKUP_CIPHERTEXT_BYTES,
+      MAX_ENCRYPTED_BACKUP_FILE_BYTES,
       MAX_BACKUP_JSON_BYTES,
       MAX_FOLDER_MANIFEST_BYTES,
       MAX_INPUT_IMAGE_BYTES,
@@ -265,10 +269,27 @@
         assert(res.images[0].mimeType === 'image/png', 'Detected MIME should be image/png');
       });
 
-      // 6. validateImageDimensions & assertBackupFileSize
-      await runTest('6. validateImageDimensions & assertBackupFileSize boundaries', async () => {
-        assert(MAX_BACKUP_JSON_BYTES === 100 * 1024 * 1024, 'MAX_BACKUP_JSON_BYTES mismatch');
-        assert(MAX_FOLDER_MANIFEST_BYTES === 20 * 1024 * 1024, 'MAX_FOLDER_MANIFEST_BYTES mismatch');
+      // 6. validateImageDimensions, symmetric backup caps & assertBackupFileSize
+      await runTest('6. validateImageDimensions, symmetric backup caps & assertBackupFileSize boundaries', async () => {
+        assert(MAX_BACKUP_PLAINTEXT_BYTES === 512 * 1024 * 1024, 'MAX_BACKUP_PLAINTEXT_BYTES mismatch');
+        assert(
+          MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES === 128 * 1024 * 1024,
+          'MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES mismatch'
+        );
+        assert(
+          MAX_ENCRYPTED_BACKUP_CIPHERTEXT_BYTES === MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES + 16,
+          'MAX_ENCRYPTED_BACKUP_CIPHERTEXT_BYTES must equal plaintext cap + 16-byte GCM tag'
+        );
+        assert(
+          MAX_ENCRYPTED_BACKUP_FILE_BYTES <= MAX_BACKUP_JSON_BYTES,
+          'Encrypted backup envelope cap must fit within MAX_BACKUP_JSON_BYTES'
+        );
+        assert(
+          MAX_BACKUP_PLAINTEXT_BYTES <= MAX_BACKUP_JSON_BYTES,
+          'Plaintext backup cap must fit within MAX_BACKUP_JSON_BYTES'
+        );
+        assert(MAX_BACKUP_JSON_BYTES === 512 * 1024 * 1024, 'MAX_BACKUP_JSON_BYTES mismatch');
+        assert(MAX_FOLDER_MANIFEST_BYTES === 64 * 1024 * 1024, 'MAX_FOLDER_MANIFEST_BYTES mismatch');
         assert(MAX_INPUT_IMAGE_BYTES === 50 * 1024 * 1024, 'MAX_INPUT_IMAGE_BYTES mismatch');
         assert(MAX_IMAGE_PIXELS === 50000000, 'MAX_IMAGE_PIXELS mismatch');
 
@@ -282,9 +303,15 @@
         assertThrows(() => validateImageDimensions(NaN, 100), 'NaN width');
 
         assertBackupFileSize({ size: 1024 }, 2048, '테스트 파일');
+        assertBackupFileSize({ size: MAX_ENCRYPTED_BACKUP_FILE_BYTES }, MAX_BACKUP_JSON_BYTES, '암호화 백업 파일');
+        assertBackupFileSize({ size: MAX_BACKUP_PLAINTEXT_BYTES }, MAX_BACKUP_JSON_BYTES, '평문 백업 파일');
         assertThrows(() => assertBackupFileSize(null, 2048), 'null file');
         assertThrows(() => assertBackupFileSize({ size: 0 }, 2048), '0-byte file');
         assertThrows(() => assertBackupFileSize({ size: 2049 }, 2048), 'oversized file');
+        assertThrows(
+          () => assertBackupFileSize({ size: MAX_BACKUP_JSON_BYTES + 1 }, MAX_BACKUP_JSON_BYTES),
+          'file exceeding MAX_BACKUP_JSON_BYTES'
+        );
       });
 
       const summary = failed === 0 ? 'ALL_SECURITY_TESTS_PASSED' : `SECURITY_TESTS_FAILED (${failed})`;

@@ -324,7 +324,13 @@ async function syncToDirectoryHandle(dirHandle, expectedGen) {
     notes,
     images: manifestImages,
   };
-  await writeFileAtomically(dirHandle, MANIFEST_FILENAME, JSON.stringify(manifest, null, 2));
+  const manifestJson = JSON.stringify(manifest, null, 2);
+  const manifestBytes = new TextEncoder().encode(manifestJson).length;
+  if (manifestBytes > MAX_FOLDER_MANIFEST_BYTES) {
+    const mb = Math.round(MAX_FOLDER_MANIFEST_BYTES / (1024 * 1024));
+    throw new Error(`폴더 백업 매니페스트(notes.json) 크기가 허용 한도(${mb}MB)를 초과합니다.`);
+  }
+  await writeFileAtomically(dirHandle, MANIFEST_FILENAME, manifestJson);
 
   if (expectedGen !== unlinkGeneration) return null;
 

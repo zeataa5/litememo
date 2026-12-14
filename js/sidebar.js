@@ -9,6 +9,8 @@ import { exportBackupStream, importBackupJSON } from './db.js';
 import { validateBackupPayload } from './backupValidator.js';
 import {
   MAX_BACKUP_JSON_BYTES,
+  MAX_BACKUP_PLAINTEXT_BYTES,
+  MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES,
   assertBackupFileSize,
   decryptBackupEnvelope,
   encryptBackupText,
@@ -571,9 +573,19 @@ export class SidebarDrawer {
         isCapacitorNative(cap) && cap?.Plugins?.Filesystem && cap?.Plugins?.Share
       );
 
+      const encoder = new TextEncoder();
+
       if (encrypt) {
         const chunks = [];
+        let totalUtf8Bytes = 0;
+        const encLimitMb = Math.round(MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES / (1024 * 1024));
         result = await exportBackupStream((chunk) => {
+          totalUtf8Bytes += encoder.encode(chunk).length;
+          if (totalUtf8Bytes > MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES) {
+            throw new Error(
+              `암호화 JSON 백업은 최대 ${encLimitMb}MB까지만 지원합니다. 일반 평문 백업 또는 로컬 폴더 자동 백업을 이용해 주세요.`
+            );
+          }
           chunks.push(chunk);
         });
         const envelope = await encryptBackupText(chunks.join(''), password);
@@ -621,8 +633,16 @@ export class SidebarDrawer {
       } else if (isNativeShare) {
         let writtenUri = null;
         let isFirstChunk = true;
+        let totalUtf8Bytes = 0;
+        const plainLimitMb = Math.round(MAX_BACKUP_PLAINTEXT_BYTES / (1024 * 1024));
         try {
           result = await exportBackupStream(async (chunk) => {
+            totalUtf8Bytes += encoder.encode(chunk).length;
+            if (totalUtf8Bytes > MAX_BACKUP_PLAINTEXT_BYTES) {
+              throw new Error(
+                `JSON 백업 크기가 허용 한도(${plainLimitMb}MB)를 초과합니다. 로컬 폴더 자동 백업을 이용해 주세요.`
+              );
+            }
             if (isFirstChunk) {
               isFirstChunk = false;
               const written = await cap.Plugins.Filesystem.writeFile({
@@ -661,7 +681,15 @@ export class SidebarDrawer {
         }
       } else {
         const parts = [];
+        let totalUtf8Bytes = 0;
+        const plainLimitMb = Math.round(MAX_BACKUP_PLAINTEXT_BYTES / (1024 * 1024));
         result = await exportBackupStream((chunk) => {
+          totalUtf8Bytes += encoder.encode(chunk).length;
+          if (totalUtf8Bytes > MAX_BACKUP_PLAINTEXT_BYTES) {
+            throw new Error(
+              `JSON 백업 크기가 허용 한도(${plainLimitMb}MB)를 초과합니다. 로컬 폴더 자동 백업을 이용해 주세요.`
+            );
+          }
           parts.push(new Blob([chunk]));
         });
         const blob = new Blob(parts, { type: 'application/json;charset=utf-8' });
