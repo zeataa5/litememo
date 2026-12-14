@@ -8,6 +8,10 @@
   <pre id="output">Running LiteMemo security self-tests…</pre>
   <script type="module">
     import {
+      BACKUP_PASSWORD_MIN_LENGTH,
+      BACKUP_PASSWORD_RECOMMENDED_LENGTH,
+      NATIVE_SHARE_CACHE_CLEANUP_MS,
+      getBackupPasswordStatus,
       MAX_BACKUP_PLAINTEXT_BYTES,
       MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES,
       MAX_ENCRYPTED_BACKUP_CIPHERTEXT_BYTES,
@@ -314,6 +318,24 @@
         );
       });
 
+      // 7. D1/D2: share-cache TTL and password policy constants + warning logic
+      await runTest('7. share cache TTL (10 min) & backup password policy (min 4, warn < 8, no max)', async () => {
+        assert(NATIVE_SHARE_CACHE_CLEANUP_MS === 600000, 'NATIVE_SHARE_CACHE_CLEANUP_MS must be 10 minutes');
+        assert(BACKUP_PASSWORD_MIN_LENGTH === 4, 'BACKUP_PASSWORD_MIN_LENGTH must be 4');
+        assert(BACKUP_PASSWORD_RECOMMENDED_LENGTH === 8, 'BACKUP_PASSWORD_RECOMMENDED_LENGTH must be 8');
+        assert(getBackupPasswordStatus('') === 'too-short', 'empty -> too-short');
+        assert(getBackupPasswordStatus('abc') === 'too-short', '3 chars -> too-short');
+        assert(getBackupPasswordStatus('abcd') === 'weak', '4 chars -> weak (warn)');
+        assert(getBackupPasswordStatus('1234567') === 'weak', '7 chars -> weak (warn)');
+        assert(getBackupPasswordStatus('12345678') === 'ok', '8 chars -> ok');
+        assert(getBackupPasswordStatus('x'.repeat(500)) === 'ok', 'very long password -> ok (no maximum)');
+        assert(getBackupPasswordStatus(undefined) === 'too-short', 'non-string -> too-short');
+        const env = await encryptBackupText('{"a":1}', 'abcd');
+        assert(isEncryptedBackupEnvelope(env), '4-char password must still encrypt');
+        const longEnv = await encryptBackupText('{"a":1}', 'p'.repeat(300));
+        const back = await decryptBackupEnvelope(longEnv, 'p'.repeat(300));
+        assert(back.a === 1, 'long password roundtrip');
+      });
       const summary = failed === 0 ? 'ALL_SECURITY_TESTS_PASSED' : `SECURITY_TESTS_FAILED (${failed})`;
       lines.push('');
       lines.push(`Passed: ${passed}, Failed: ${failed}`);

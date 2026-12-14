@@ -25,6 +25,19 @@ export const MAX_INPUT_IMAGE_BYTES = 50 * 1024 * 1024; // 50 MB
 export const MAX_IMAGE_PIXELS = 50000000; // 50M pixels
 export const ENCRYPTED_BACKUP_FORMAT = 'litememo-encrypted-v1';
 export const PBKDF2_ITERATIONS = 210000;
+export const BACKUP_PASSWORD_MIN_LENGTH = 4; // hard minimum (no maximum)
+export const BACKUP_PASSWORD_RECOMMENDED_LENGTH = 8; // shorter passwords trigger a confirm warning
+export const NATIVE_SHARE_CACHE_CLEANUP_MS = 10 * 60 * 1000; // 10 min: share temp file delete timer & startup cleanup min age
+
+/**
+ * Classifies a backup password: 'too-short' (< min), 'weak' (min..recommended-1, needs confirm), 'ok'.
+ */
+export function getBackupPasswordStatus(password) {
+  const len = typeof password === 'string' ? password.length : 0;
+  if (len < BACKUP_PASSWORD_MIN_LENGTH) return 'too-short';
+  if (len < BACKUP_PASSWORD_RECOMMENDED_LENGTH) return 'weak';
+  return 'ok';
+}
 
 const MIN_PBKDF2_ITERATIONS = 100000;
 const MAX_PBKDF2_ITERATIONS = 1000000;
@@ -376,8 +389,8 @@ export async function encryptBackupText(plainJsonString, password) {
   if (typeof plainJsonString !== 'string' || !plainJsonString) {
     throw new Error('암호화할 백업 데이터가 비어 있습니다.');
   }
-  if (typeof password !== 'string' || password.length < 4) {
-    throw new Error('암호화 비밀번호는 4자 이상 입력해 주세요.');
+  if (typeof password !== 'string' || password.length < BACKUP_PASSWORD_MIN_LENGTH) {
+    throw new Error(`암호화 비밀번호는 ${BACKUP_PASSWORD_MIN_LENGTH}자 이상 입력해 주세요.`);
   }
 
   const encoder = new TextEncoder();

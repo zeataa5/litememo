@@ -6,9 +6,8 @@
  */
 
 import { isCapacitorNative } from './storage/index.js';
-import { sanitizeFileName } from './security.js';
+import { NATIVE_SHARE_CACHE_CLEANUP_MS, sanitizeFileName } from './security.js';
 
-const NATIVE_SHARE_CACHE_CLEANUP_MS = 60000;
 const NATIVE_TEMP_FILE_RE = /^(?:memo-lite-backup-.*\.json|memo-lite-share-.*)$/i;
 
 function getCap() {
@@ -195,6 +194,11 @@ export async function cleanupNativeShareCache() {
     for (const entry of entries) {
       const name = typeof entry === 'string' ? entry : entry?.name;
       if (typeof name !== 'string' || !NATIVE_TEMP_FILE_RE.test(name)) continue;
+      // Skip files younger than the cleanup window (may still be in use by a share target).
+      const mtime = typeof entry === 'object' ? Number(entry?.mtime) : NaN;
+      if (Number.isFinite(mtime) && mtime > 0 && Date.now() - mtime < NATIVE_SHARE_CACHE_CLEANUP_MS) {
+        continue;
+      }
       try {
         await Filesystem.deleteFile({ path: name, directory: 'CACHE' });
         deleted += 1;

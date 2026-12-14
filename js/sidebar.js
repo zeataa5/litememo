@@ -10,10 +10,14 @@ import { validateBackupPayload } from './backupValidator.js';
 import {
   MAX_BACKUP_JSON_BYTES,
   MAX_BACKUP_PLAINTEXT_BYTES,
+  BACKUP_PASSWORD_MIN_LENGTH,
+  BACKUP_PASSWORD_RECOMMENDED_LENGTH,
   MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES,
+  NATIVE_SHARE_CACHE_CLEANUP_MS,
   assertBackupFileSize,
   decryptBackupEnvelope,
   encryptBackupText,
+  getBackupPasswordStatus,
   isEncryptedBackupEnvelope,
   supportsBackupEncryption,
 } from './security.js';
@@ -130,6 +134,16 @@ export class SidebarDrawer {
     this.el.backupPasswordModal?.addEventListener('click', (e) => {
       if (e.target === this.el.backupPasswordModal && !this.passwordModalBusy) {
         this.closeBackupPasswordModal();
+      }
+    });
+    this.el.backupPasswordInput?.addEventListener('input', () => {
+      if (this.pendingShortPassword === null || this.pendingShortPassword === undefined) return;
+      if (this.el.backupPasswordInput.value !== this.pendingShortPassword) {
+        this.pendingShortPassword = null;
+        this.setBackupPasswordError('');
+        if (this.el.backupPasswordPrimaryBtn && this.passwordModalMode === 'export') {
+          this.el.backupPasswordPrimaryBtn.textContent = '비밀번호로 암호화 백업';
+        }
       }
     });
     this.el.backupPasswordInput?.addEventListener('keydown', (e) => {
@@ -405,6 +419,7 @@ export class SidebarDrawer {
     if (!modal) return;
     this.passwordModalMode = mode;
     this.passwordModalBusy = false;
+    this.pendingShortPassword = null;
 
     const cryptoAvailable = supportsBackupEncryption();
     const input = this.el.backupPasswordInput;
@@ -493,6 +508,7 @@ export class SidebarDrawer {
     this.passwordModalMode = null;
     this.passwordModalBusy = false;
     this.pendingEncryptedPayload = null;
+    this.pendingShortPassword = null;
   }
 
   setBackupPasswordError(message) {
@@ -514,11 +530,26 @@ export class SidebarDrawer {
     const password = this.el.backupPasswordInput?.value || '';
 
     if (this.passwordModalMode === 'export') {
-      if (password.length < 4) {
-        this.setBackupPasswordError('비밀번호는 4자 이상 입력해 주세요.');
+      const status = getBackupPasswordStatus(password);
+      if (status === 'too-short') {
+        this.pendingShortPassword = null;
+        this.setBackupPasswordError(`비밀번호는 ${BACKUP_PASSWORD_MIN_LENGTH}자 이상 입력해 주세요.`);
         this.el.backupPasswordInput?.focus();
         return;
       }
+      if (status === 'weak' && this.pendingShortPassword !== password) {
+        // First click: warn and require a second click to continue with the short password.
+        this.pendingShortPassword = password;
+        this.setBackupPasswordError(
+          `비밀번호가 짧습니다. ${BACKUP_PASSWORD_RECOMMENDED_LENGTH}자 이상을 권장합니다. 그대로 사용하려면 '짧은 비밀번호로 계속'을 누르고, 바꾸려면 비밀번호를 수정해 주세요.`
+        );
+        if (this.el.backupPasswordPrimaryBtn) {
+          this.el.backupPasswordPrimaryBtn.textContent = '짧은 비밀번호로 계속';
+        }
+        this.el.backupPasswordInput?.focus();
+        return;
+      }
+      this.pendingShortPassword = null;
       this.setBackupPasswordError('');
       this.closeBackupPasswordModal();
       await this.executeJsonBackup({ encrypt: true, password });
@@ -610,7 +641,7 @@ export class SidebarDrawer {
               cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(
                 () => {}
               );
-            }, 60000);
+            }, NATIVE_SHARE_CACHE_CLEANUP_MS);
           } catch (nativeErr) {
             if (wroteFile) {
               cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(
@@ -670,7 +701,7 @@ export class SidebarDrawer {
             cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(
               () => {}
             );
-          }, 60000);
+          }, NATIVE_SHARE_CACHE_CLEANUP_MS);
         } catch (nativeErr) {
           if (!isFirstChunk) {
             cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(
