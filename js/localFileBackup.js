@@ -27,7 +27,8 @@ const HANDLE_DB_VERSION = 1;
 const STORE_HANDLES = 'handles';
 const AUTO_BACKUP_DIR_KEY = 'autoBackupDir';
 const LAST_MIRROR_TS_KEY = 'litememo_last_file_mirror_at';
-const IMAGES_SUBDIR = 'images';
+const IMAGES_SUBDIR = 'memo-lite-images';
+const LEGACY_IMAGES_SUBDIR = 'images';
 const MANIFEST_FILENAME = 'notes.json';
 
 let handleDbPromise = null;
@@ -205,10 +206,45 @@ function runSerializedMirror(task) {
   return run;
 }
 
+async function readTrackedDiskFiles(dirHandle) {
+  const tracked = new Set();
+  try {
+    const manifestHandle = await dirHandle.getFileHandle(MANIFEST_FILENAME);
+    const file = await manifestHandle.getFile();
+    const parsed = JSON.parse(await file.text());
+    if (Array.isArray(parsed?.images)) {
+      for (const img of parsed.images) {
+        if (img && typeof img.diskFile === 'string' && img.diskFile.trim()) {
+          tracked.add(img.diskFile.trim());
+        }
+      }
+    }
+  } catch {
+    /* No previous notes.json or unreadable; nothing tracked to prune */
+  }
+  return tracked;
+}
+
+function collectReferencedImageIds(notes) {
+  const ids = new Set();
+  for (const note of notes) {
+    if (!Array.isArray(note?.blocks)) continue;
+    for (const block of note.blocks) {
+      if (block?.type === 'image' && typeof block.imageId === 'string' && block.imageId) {
+        ids.add(block.imageId);
+      }
+    }
+  }
+  return ids;
+}
+
 async function syncToDirectoryHandle(dirHandle, expectedGen) {
   if (expectedGen !== unlinkGeneration) return null;
 
   const [notes, imageMetas] = await Promise.all([getAllNotes(), listImageMeta()]);
+  if (expectedGen !== unlinkGeneration) return null;
+
+  const previouslyTracked = await readTrackedDiskFiles(dirHandle);
   if (expectedGen !== unlinkGeneration) return null;
 
   const imagesDir = await dirHandle.getDirectoryHandle(IMAGES_SUBDIR, { create: true });
@@ -219,17 +255,19 @@ async function syncToDirectoryHandle(dirHandle, expectedGen) {
   }));
   const expectedFiles = new Set(plannedImages.map((item) => item.diskFile));
 
-  // Scan existing files once to skip unchanged images and delete stale ones
+  // Scan existing files once to skip unchanged images and prune only files
+  // previously tracked in notes.json (never delete unrelated user files)
   const existingSizes = new Map();
   let removedImages = 0;
   if (typeof imagesDir.entries === 'function') {
     for await (const [entryName, entryHandle] of imagesDir.entries()) {
       if (entryHandle.kind !== 'file' || entryName.startsWith('.')) continue;
-      if (!expectedFiles.has(entryName)) {
+      if (previouslyTracked.has(entryName) && !expectedFiles.has(entryName)) {
         await imagesDir.removeEntry(entryName).catch(() => {});
         removedImages += 1;
         continue;
       }
+      if (!expectedFiles.has(entryName)) continue;
       try {
         const file = await entryHandle.getFile();
         existingSizes.set(entryName, file.size);
@@ -312,19 +350,62 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
   const parsed = JSON.parse(await manifestFile.text());
   const validated = validateFolderNotesManifest(parsed);
 
+  let notesToImport = validated.notes;
+  let imagesToLoad = validated.images;
+  let keptLocalCount = 0;
+
+  if (mode === 'merge') {
+    const [localNotes, localImageMetas] = await Promise.all([getAllNotes(), listImageMeta()]);
+    const localNotesById = new Map(localNotes.map((n) => [n.id, n]));
+    const localImageIds = new Set(localImageMetas.map((m) => m.id));
+
+    notesToImport = [];
+    for (const note of validated.notes) {
+      const local = localNotesById.get(note.id);
+      if (!local) {
+        notesToImport.push(note);
+        continue;
+      }
+      const backupTs = Number(note.updatedAt) || 0;
+      const localTs = Number(local.updatedAt) || 0;
+      if (backupTs > localTs) {
+        notesToImport.push(note);
+      } else {
+        keptLocalCount += 1;
+      }
+    }
+
+    const importNoteIds = new Set(notesToImport.map((n) => n.id));
+    const importImageIds = collectReferencedImageIds(notesToImport);
+    const keptLocalImageIds = collectReferencedImageIds(
+      localNotes.filter((n) => !importNoteIds.has(n.id))
+    );
+
+    imagesToLoad = validated.images.filter(
+      (imgMeta) =>
+        importImageIds.has(imgMeta.id) ||
+        (imgMeta.noteId && importNoteIds.has(imgMeta.noteId)) ||
+        (keptLocalImageIds.has(imgMeta.id) && !localImageIds.has(imgMeta.id))
+    );
+  }
+
   let imagesDir = null;
-  if (validated.images.length > 0) {
+  if (imagesToLoad.length > 0) {
     try {
       imagesDir = await dirHandle.getDirectoryHandle(IMAGES_SUBDIR);
     } catch {
-      imagesDir = null;
+      try {
+        imagesDir = await dirHandle.getDirectoryHandle(LEGACY_IMAGES_SUBDIR);
+      } catch {
+        imagesDir = null;
+      }
     }
   }
 
   const imageRecords = [];
   let skippedImages = validated.skippedImages;
 
-  for (const imgMeta of validated.images) {
+  for (const imgMeta of imagesToLoad) {
     if (!imagesDir) {
       skippedImages += 1;
       continue;
@@ -358,9 +439,20 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
     }
   }
 
-  const res = await importFolderBackupData(validated.notes, imageRecords, mode);
+  if (mode === 'merge' && notesToImport.length === 0 && imageRecords.length === 0) {
+    return {
+      notesCount: 0,
+      keptLocalCount,
+      imagesCount: 0,
+      skippedNotes: validated.skippedNotes,
+      skippedImages,
+    };
+  }
+
+  const res = await importFolderBackupData(notesToImport, imageRecords, mode);
   return {
     notesCount: res.notesCount,
+    keptLocalCount,
     imagesCount: res.imagesCount,
     skippedNotes: validated.skippedNotes,
     skippedImages,
@@ -527,7 +619,7 @@ export async function restoreFromLinkedFolder(mode = 'merge') {
   if (permission !== 'granted') {
     throw new Error('폴더 읽기 권한이 허용되지 않았습니다.');
   }
-  return restoreFromDirectoryHandle(dirHandle, mode);
+  return runSerializedMirror(() => restoreFromDirectoryHandle(dirHandle, mode));
 }
 
 /**

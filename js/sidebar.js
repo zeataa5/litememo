@@ -227,7 +227,13 @@ export class SidebarDrawer {
         if (!status.supported) return;
         if (!status.linked) {
           const res = await linkLocalBackupFolder({
-            onExistingBackup: ({ name }) => this.promptFolderBackupConflict(name),
+            onExistingBackup: async ({ name }) => {
+              const choice = await this.promptFolderBackupConflict(name);
+              if (choice === 'restore-merge' && store.dirty) {
+                await store.flushSave('폴더 복원 전 저장');
+              }
+              return choice;
+            },
           });
           if (res?.cancelled) return;
           if (res?.restoredResult) {
@@ -237,8 +243,10 @@ export class SidebarDrawer {
           await this.refreshLocalBackupStatus();
           this.refreshPersistStatus();
           if (res?.restoredResult) {
+            const rr = res.restoredResult;
+            const keptText = rr.keptLocalCount > 0 ? `, 최신 로컬 유지 ${rr.keptLocalCount}개` : '';
             this.callbacks.onToast?.(
-              `기존 백업 병합(${res.restoredResult.notesCount}개) 후 폴더 자동 백업 연결됨 · ${res.name}`
+              `기존 백업 병합(반영 ${rr.notesCount}개${keptText}) 후 폴더 자동 백업 연결됨 · ${res.name}`
             );
           } else {
             this.callbacks.onToast?.(`폴더 자동 백업 연결됨 · ${res.name}`);
@@ -279,17 +287,21 @@ export class SidebarDrawer {
       try {
         if (
           !confirm(
-            '연결된 폴더의 백업(notes.json + images)을 현재 메모와 병합해 복원할까요?'
+            '연결된 폴더의 백업(notes.json + memo-lite-images)을 현재 메모와 비교해 더 최근 수정본 기준으로 병합 복원할까요?'
           )
         ) {
           return;
+        }
+        if (store.dirty) {
+          await store.flushSave('폴더 복원 전 저장');
         }
         const res = await restoreFromLinkedFolder('merge');
         await store.reloadFromDB();
         this.render();
         this.refreshStorageStats();
+        const keptText = res.keptLocalCount > 0 ? `, 최신 로컬 유지 ${res.keptLocalCount}개` : '';
         this.callbacks.onToast?.(
-          `폴더 백업 복원 완료 · 메모 ${res.notesCount}개, 이미지 ${res.imagesCount}장`
+          `폴더 백업 병합 완료 · 반영 ${res.notesCount}개${keptText}, 이미지 ${res.imagesCount}장`
         );
       } catch (err) {
         console.error('Local folder restore failed:', err);
@@ -315,7 +327,7 @@ export class SidebarDrawer {
     }
 
     if (summary) {
-      summary.textContent = `선택한 '${folderName}' 폴더에 기존 백업(notes.json)이 있습니다. 어떻게 진행할까요?`;
+      summary.textContent = `선택한 '${folderName}' 폴더에 기존 백업(notes.json)이 있습니다. 병합 시 더 최근 수정본이 우선 유지됩니다. 어떻게 진행할까요?`;
     }
     modal.hidden = false;
 

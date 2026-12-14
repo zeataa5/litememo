@@ -1,4 +1,4 @@
-const CACHE_NAME = 'litememo-v13';
+const CACHE_NAME = 'litememo-v14';
 const ASSETS = [
   './',
   './index.html',
