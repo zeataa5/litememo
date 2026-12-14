@@ -7,7 +7,16 @@
 
 ---
 
-## 사전 준비
+## 가장 간단한 방법: GitHub Actions 자동 APK 빌드 (Android)
+
+PC에 Node.js나 Android Studio를 설치하지 않아도, `main` 브랜치에 푸시되거나 GitHub **Actions → Build Android APK → Run workflow**를 실행하면 자동으로 `.apk`가 생성됩니다.
+
+- **바로 설치하기 (권장):** GitHub 저장소의 **Releases → `android-latest`** 에서 `memo-lite-android.apk`를 스마트폰으로 직접 내려받아 설치하세요.
+- **워크플로 아티팩트:** 각 실행의 **Actions → Artifacts (`memo-lite-android-apk`)**에서도 30일간 다운로드할 수 있습니다.
+
+---
+
+## PC에서 직접 빌드할 때 (사전 준비)
 
 - **Node.js 20 LTS 이상** (`node -v`, `npm -v`)
 - **Android 빌드:** Android Studio + Android SDK
