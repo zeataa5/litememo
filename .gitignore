@@ -6,6 +6,18 @@ dist/
 android/
 ios/
 
+# Signing keys, secrets, and local user backups
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+.env
+.env.*
+memo-lite-backup-*.json
+notes.json
+memo-lite-images/
+
 # OS & editor artifacts
 .DS_Store
 Thumbs.db

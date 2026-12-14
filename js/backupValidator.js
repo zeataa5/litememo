@@ -6,6 +6,8 @@
  * types, oversized fields, external fetch URLs, or non-image MIME payloads.
  */
 
+import { detectImageMimeFromBytes, sanitizeSafeId } from './security.js';
+
 const SUPPORTED_BACKUP_VERSION = 1;
 const MAX_NOTES = 10000;
 const MAX_BLOCKS_PER_NOTE = 5000;
@@ -58,11 +60,7 @@ function clampNonNegInt(val, max = Number.MAX_SAFE_INTEGER) {
 }
 
 function sanitizeId(raw, fallbackPrefix = 'id', index = 0) {
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim().slice(0, 128);
-    if (trimmed) return trimmed;
-  }
-  return `${fallbackPrefix}_${Date.now().toString(36)}_${index}`;
+  return sanitizeSafeId(raw, fallbackPrefix, index);
 }
 
 function sanitizeImageBlockMeta(rawMeta) {
@@ -97,8 +95,8 @@ export function sanitizeBlock(raw, index = 0) {
   }
 
   if (type === 'image') {
-    const imageId = typeof raw.imageId === 'string' ? raw.imageId.trim().slice(0, 128) : '';
-    if (!imageId) return null;
+    if (typeof raw.imageId !== 'string' || !raw.imageId.trim()) return null;
+    const imageId = sanitizeSafeId(raw.imageId, 'img', index);
     return {
       id,
       type: 'image',
@@ -130,7 +128,7 @@ export function sanitizeNote(raw) {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
 
-  const id = raw.id.trim().slice(0, 128);
+  const id = sanitizeSafeId(raw.id, 'note', 0);
   const title = typeof raw.title === 'string' ? raw.title.slice(0, 500) : '';
   const icon =
     typeof raw.icon === 'string' && raw.icon.trim()
@@ -220,9 +218,14 @@ export function decodeSafeImageDataUrl(dataUrl) {
     bytes[i] = binary.charCodeAt(i);
   }
 
+  const detectedMime = detectImageMimeFromBytes(bytes);
+  if (!detectedMime || !ALLOWED_IMAGE_MIMES.has(detectedMime)) {
+    throw new Error('이미지 파일 시그니처가 유효하지 않습니다.');
+  }
+
   return {
-    blob: new Blob([bytes], { type: mimeType }),
-    mimeType,
+    blob: new Blob([bytes], { type: detectedMime }),
+    mimeType: detectedMime,
   };
 }
 
@@ -241,8 +244,11 @@ function sanitizeBackupImage(raw) {
       : now;
 
   return {
-    id: raw.id.trim().slice(0, 128),
-    noteId: typeof raw.noteId === 'string' ? raw.noteId.trim().slice(0, 128) : '',
+    id: sanitizeSafeId(raw.id, 'img', 0),
+    noteId:
+      typeof raw.noteId === 'string' && raw.noteId.trim()
+        ? sanitizeSafeId(raw.noteId, 'note', 0)
+        : '',
     mimeType: decoded.mimeType,
     originalSize,
     compressedSize,
@@ -348,8 +354,11 @@ export function validateFolderNotesManifest(payload) {
           ? rawImg.createdAt
           : now;
       images.push({
-        id: rawImg.id.trim().slice(0, 128),
-        noteId: typeof rawImg.noteId === 'string' ? rawImg.noteId.trim().slice(0, 128) : '',
+        id: sanitizeSafeId(rawImg.id, 'img', 0),
+        noteId:
+          typeof rawImg.noteId === 'string' && rawImg.noteId.trim()
+            ? sanitizeSafeId(rawImg.noteId, 'note', 0)
+            : '',
         diskFile,
         mimeType,
         originalSize: clampNonNegInt(rawImg.originalSize),

@@ -6,6 +6,10 @@
  */
 
 import { isCapacitorNative } from './storage/index.js';
+import { sanitizeFileName } from './security.js';
+
+const NATIVE_SHARE_CACHE_CLEANUP_MS = 60000;
+const NATIVE_TEMP_FILE_RE = /^(?:memo-lite-backup-.*\.json|memo-lite-share-.*)$/i;
 
 function getCap() {
   return typeof window !== 'undefined' ? window.Capacitor : null;
@@ -124,33 +128,84 @@ async function photoResultToFile(photo, baseName) {
  */
 export async function shareOrDownloadBlob({ blob, fileName, title = '메모 라이트 이미지' }) {
   if (!blob) throw new Error('저장할 데이터가 없습니다.');
+  const safeFileName = sanitizeFileName(fileName, { fallback: 'memo-lite-image' });
   const cap = getCap();
 
   if (isCapacitorNative(cap) && cap?.Plugins?.Filesystem && cap?.Plugins?.Share) {
+    const cacheFileName = safeFileName.toLowerCase().startsWith('memo-lite-share-')
+      ? safeFileName
+      : sanitizeFileName(`memo-lite-share-${safeFileName}`, { fallback: 'memo-lite-share-image' });
     const base64 = await blobToBase64(blob);
-    const written = await cap.Plugins.Filesystem.writeFile({
-      path: fileName,
-      data: base64,
-      directory: 'CACHE',
-    });
-    await cap.Plugins.Share.share({
-      title,
-      url: written.uri,
-      dialogTitle: `${title} 저장 / 공유`,
-    });
-    return 'shared';
+    let wroteFile = false;
+    try {
+      const written = await cap.Plugins.Filesystem.writeFile({
+        path: cacheFileName,
+        data: base64,
+        directory: 'CACHE',
+      });
+      wroteFile = true;
+      await cap.Plugins.Share.share({
+        title,
+        url: written.uri,
+        dialogTitle: `${title} 저장 / 공유`,
+      });
+      setTimeout(() => {
+        cap.Plugins.Filesystem.deleteFile({ path: cacheFileName, directory: 'CACHE' }).catch(() => {});
+      }, NATIVE_SHARE_CACHE_CLEANUP_MS);
+      return 'shared';
+    } catch (err) {
+      if (wroteFile) {
+        cap.Plugins.Filesystem.deleteFile({ path: cacheFileName, directory: 'CACHE' }).catch(() => {});
+      }
+      throw err;
+    }
   }
 
   // Standard browser download (most reliable across desktop & mobile web)
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = fileName;
+  a.download = safeFileName;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   return 'downloaded';
+}
+
+/**
+ * Best-effort cleanup of leftover temporary backup/share files in Capacitor `CACHE`.
+ * Safe to invoke on startup; ignores any platform/filesystem errors.
+ */
+export async function cleanupNativeShareCache() {
+  const cap = getCap();
+  const Filesystem = cap?.Plugins?.Filesystem;
+  if (
+    !isCapacitorNative(cap) ||
+    typeof Filesystem?.readdir !== 'function' ||
+    typeof Filesystem?.deleteFile !== 'function'
+  ) {
+    return 0;
+  }
+
+  let deleted = 0;
+  try {
+    const res = await Filesystem.readdir({ path: '', directory: 'CACHE' });
+    const entries = Array.isArray(res?.files) ? res.files : [];
+    for (const entry of entries) {
+      const name = typeof entry === 'string' ? entry : entry?.name;
+      if (typeof name !== 'string' || !NATIVE_TEMP_FILE_RE.test(name)) continue;
+      try {
+        await Filesystem.deleteFile({ path: name, directory: 'CACHE' });
+        deleted += 1;
+      } catch {
+        /* ignore individual cleanup error */
+      }
+    }
+  } catch {
+    /* ignore readdir error */
+  }
+  return deleted;
 }
 
 /**

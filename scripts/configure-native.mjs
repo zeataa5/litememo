@@ -28,6 +28,7 @@ const ANDROID_APPLICATION_ATTRS = [
   ['android:allowBackup', 'false'],
   ['android:fullBackupContent', 'false'],
   ['android:dataExtractionRules', '@xml/data_extraction_rules'],
+  ['android:usesCleartextTraffic', 'false'],
 ];
 
 const ANDROID_DATA_EXTRACTION_XML = `<?xml version="1.0" encoding="utf-8"?>
@@ -226,7 +227,7 @@ export function configureAndroidManifest(rootDir) {
     writeFileSync(manifestPath, updated, 'utf8');
     status = 'updated';
     console.log(
-      `[configure-native] Updated ${manifestPath} (allowBackup="false", fullBackupContent="false", dataExtractionRules).`,
+      `[configure-native] Updated ${manifestPath} (allowBackup="false", fullBackupContent="false", dataExtractionRules, usesCleartextTraffic="false").`,
     );
   } else {
     console.log(`[configure-native] ${manifestPath} is already up to date.`);

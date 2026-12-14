@@ -14,6 +14,7 @@ import { ALLOWED_BLOCK_TYPES } from './backupValidator.js';
 import { compressImageToWebP, formatBytes } from './imageCompressor.js';
 import { shareOrDownloadBlob } from './nativeBridge.js';
 import { isQuotaExceededError } from './persistence.js';
+import { escapeCssAttrValue, extractSafeUrls, sanitizeFileName } from './security.js';
 import { uid } from './store.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -30,37 +31,6 @@ function createCheckmarkSvg() {
   path.setAttribute('stroke-linejoin', 'round');
   svg.appendChild(path);
   return svg;
-}
-
-const URL_EXTRACT_RE = /https?:\/\/[^\s<>"'`]+/gi;
-
-function extractSafeUrls(...texts) {
-  const seen = new Set();
-  const results = [];
-  for (const text of texts) {
-    if (typeof text !== 'string' || !text.includes('http')) continue;
-    const matches = text.match(URL_EXTRACT_RE);
-    if (!matches) continue;
-    for (let raw of matches) {
-      raw = raw.replace(/[),.;!?'"”’\]}]+$/g, '');
-      try {
-        const parsed = new URL(raw);
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
-        const href = parsed.href;
-        if (seen.has(href)) continue;
-        seen.add(href);
-        const host = parsed.hostname.replace(/^www\./, '');
-        const path = parsed.pathname === '/' ? '' : parsed.pathname;
-        const rawLabel = `${host}${path}`;
-        const label = rawLabel.length > 36 ? `${rawLabel.slice(0, 35)}…` : rawLabel;
-        results.push({ href, label });
-        if (results.length >= 3) return results;
-      } catch {
-        /* ignore malformed URL */
-      }
-    }
-  }
-  return results;
 }
 
 const SLASH_ITEMS = [
@@ -210,8 +180,8 @@ export class BlockEditor {
     });
     dropZone.addEventListener('drop', async (e) => {
       dropZone.classList.remove('is-dragover');
-      const files = Array.from(e.dataTransfer?.files || []).filter((f) =>
-        f.type.startsWith('image/')
+      const files = Array.from(e.dataTransfer?.files || []).filter(
+        (f) => f.type.startsWith('image/') && f.type.toLowerCase() !== 'image/svg+xml'
       );
       if (files.length > 0) {
         e.preventDefault();
@@ -223,7 +193,7 @@ export class BlockEditor {
     document.addEventListener('paste', async (e) => {
       const items = Array.from(e.clipboardData?.items || []);
       const imageFiles = items
-        .filter((item) => item.type.startsWith('image/'))
+        .filter((item) => item.type.startsWith('image/') && item.type.toLowerCase() !== 'image/svg+xml')
         .map((item) => item.getAsFile())
         .filter(Boolean);
       if (imageFiles.length > 0) {
@@ -1128,14 +1098,18 @@ export class BlockEditor {
     this.el.blocksList.querySelectorAll('.block-row.is-focused').forEach((el) => {
       el.classList.remove('is-focused');
     });
-    const activeRow = this.el.blocksList.querySelector(`[data-block-id="${blockId}"]`);
+    const activeRow = this.el.blocksList.querySelector(
+      `[data-block-id="${escapeCssAttrValue(blockId)}"]`
+    );
     if (activeRow) activeRow.classList.add('is-focused');
     this.callbacks.onFocusChange?.(this.getFocusedBlock());
   }
 
   focusBlock(blockId, caretPos = null) {
     this.setFocusedBlock(blockId);
-    const textarea = this.el.blocksList.querySelector(`textarea[data-block-id="${blockId}"]`);
+    const textarea = this.el.blocksList.querySelector(
+      `textarea[data-block-id="${escapeCssAttrValue(blockId)}"]`
+    );
     if (!textarea) return;
     textarea.focus({ preventScroll: false });
     if (typeof caretPos === 'number') {
@@ -1269,9 +1243,11 @@ export class BlockEditor {
   async insertImageFiles(fileList) {
     const note = store.getActiveNote();
     if (!note || note.trashed) return;
-    const files = Array.from(fileList || []).filter((f) => f && f.type.startsWith('image/'));
+    const files = Array.from(fileList || []).filter(
+      (f) => f && f.type.startsWith('image/') && f.type.toLowerCase() !== 'image/svg+xml'
+    );
     if (files.length === 0) {
-      this.callbacks.onToast?.('이미지 파일만 첨부할 수 있습니다.');
+      this.callbacks.onToast?.('SVG를 제외한 이미지 파일만 첨부할 수 있습니다.');
       return;
     }
 
@@ -1376,7 +1352,9 @@ export class BlockEditor {
       );
 
       if (lastAddedId) {
-        const card = this.el.blocksList.querySelector(`[data-block-id="${lastAddedId}"]`);
+        const card = this.el.blocksList.querySelector(
+          `[data-block-id="${escapeCssAttrValue(lastAddedId)}"]`
+        );
         card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     }
@@ -1587,8 +1565,12 @@ export class BlockEditor {
         return;
       }
       const ext = record.mimeType === 'image/jpeg' ? 'jpg' : record.mimeType === 'image/png' ? 'png' : 'webp';
-      const safeCap = (block.caption || '').replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 32);
-      const fileName = `${safeCap || block.imageId}.${ext}`;
+      const safeCap = (block.caption || '').trim().slice(0, 32);
+      const fileName = sanitizeFileName(safeCap || block.imageId, {
+        fallback: 'memo-lite-image',
+        ext,
+        maxLength: 64,
+      });
       const outcome = await shareOrDownloadBlob({
         blob: record.blob,
         fileName,

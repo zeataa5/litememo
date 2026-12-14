@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>RUNNING</title>
+</head>
+<body>
+  <pre id="output">Running LiteMemo security self-tests…</pre>
+  <script type="module">
+    import {
+      MAX_BACKUP_JSON_BYTES,
+      MAX_FOLDER_MANIFEST_BYTES,
+      MAX_INPUT_IMAGE_BYTES,
+      MAX_IMAGE_PIXELS,
+      ENCRYPTED_BACKUP_FORMAT,
+      PBKDF2_ITERATIONS,
+      sanitizeSafeId,
+      escapeCssAttrValue,
+      sanitizeFileName,
+      detectImageMimeFromBytes,
+      detectImageMimeFromBlob,
+      isSvgOrMarkupFile,
+      validateImageDimensions,
+      assertBackupFileSize,
+      extractSafeUrls,
+      supportsBackupEncryption,
+      isEncryptedBackupEnvelope,
+      encryptBackupText,
+      decryptBackupEnvelope,
+    } from '../js/security.js';
+    import { sanitizeNote, validateBackupPayload } from '../js/backupValidator.js';
+
+    const lines = [];
+    let passed = 0;
+    let failed = 0;
+
+    function assert(cond, msg) {
+      if (!cond) throw new Error(msg || 'Assertion failed');
+    }
+
+    async function assertRejects(fn, msg) {
+      let threw = false;
+      try {
+        await fn();
+      } catch {
+        threw = true;
+      }
+      if (!threw) throw new Error(`Expected rejection: ${msg}`);
+    }
+
+    function assertThrows(fn, msg) {
+      let threw = false;
+      try {
+        fn();
+      } catch {
+        threw = true;
+      }
+      if (!threw) throw new Error(`Expected throw: ${msg}`);
+    }
+
+    async function runTest(name, fn) {
+      try {
+        await fn();
+        passed += 1;
+        lines.push(`[PASS] ${name}`);
+      } catch (err) {
+        failed += 1;
+        lines.push(`[FAIL] ${name}: ${err?.message || err}`);
+      }
+    }
+
+    // Minimal valid 1x1 PNG (67 bytes)
+    const VALID_PNG_B64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    async function main() {
+      // 1. Web Crypto PBKDF2 + AES-256-GCM encryption/decryption
+      await runTest('1. AES-256-GCM + PBKDF2 roundtrip (small + >64KB chunked Base64)', async () => {
+        assert(supportsBackupEncryption(), 'Web Crypto API should be available on localhost');
+        assert(PBKDF2_ITERATIONS === 210000, 'PBKDF2_ITERATIONS must be 210000');
+
+        const largeBody = '가나다라ABCD1234'.repeat(7000); // > 84K chars, > 140KB UTF-8
+        const samplePayload = {
+          app: 'LiteMemo',
+          version: 1,
+          notes: [{ id: 'n1', title: '테스트', blocks: [{ id: 'b1', type: 'paragraph', text: largeBody }] }],
+          images: [],
+        };
+        const plainJson = JSON.stringify(samplePayload);
+        assert(plainJson.length > 65536, 'Payload should exceed 64KB');
+
+        const envelope = await encryptBackupText(plainJson, 'secret-pass-1234');
+        assert(isEncryptedBackupEnvelope(envelope), 'Envelope format check failed');
+        assert(envelope.format === ENCRYPTED_BACKUP_FORMAT, 'Format constant mismatch');
+        assert(envelope.kdf === 'PBKDF2-SHA256', 'KDF mismatch');
+        assert(envelope.cipher === 'AES-256-GCM', 'Cipher mismatch');
+        assert(envelope.iterations === 210000, 'Iterations mismatch');
+
+        const decrypted = await decryptBackupEnvelope(envelope, 'secret-pass-1234');
+        assert(decrypted.notes[0].blocks[0].text === largeBody, 'Decrypted large payload mismatch');
+
+        // Wrong password
+        await assertRejects(
+          () => decryptBackupEnvelope(envelope, 'wrong-password'),
+          'Wrong password should fail'
+        );
+
+        // Tampered ciphertext
+        const tamperedCipher = { ...envelope, ciphertext: 'AA' + envelope.ciphertext.slice(2) };
+        await assertRejects(
+          () => decryptBackupEnvelope(tamperedCipher, 'secret-pass-1234'),
+          'Tampered ciphertext should fail'
+        );
+
+        // Tampered IV
+        const tamperedIv = { ...envelope, iv: 'AAAAAAAAAAAAAAAA' };
+        await assertRejects(
+          () => decryptBackupEnvelope(tamperedIv, 'secret-pass-1234'),
+          'Tampered IV should fail'
+        );
+
+        // Invalid iterations bounds (too low / too high / non-int)
+        await assertRejects(
+          () => decryptBackupEnvelope({ ...envelope, iterations: 1000 }, 'secret-pass-1234'),
+          'Too low iterations should fail'
+        );
+        await assertRejects(
+          () => decryptBackupEnvelope({ ...envelope, iterations: 5000000 }, 'secret-pass-1234'),
+          'Too high iterations should fail'
+        );
+        await assertRejects(
+          () => decryptBackupEnvelope({ ...envelope, iterations: 210000.5 }, 'secret-pass-1234'),
+          'Non-integer iterations should fail'
+        );
+
+        // Short password
+        await assertRejects(
+          () => encryptBackupText(plainJson, '123'),
+          'Short password (<4 chars) should fail'
+        );
+      });
+
+      // 2. Magic-byte detection & SVG/markup blocking
+      await runTest('2. Magic-byte detection & SVG/markup blocking', async () => {
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+        const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+        const gif87Bytes = new TextEncoder().encode('GIF87a....');
+        const gif89Bytes = new TextEncoder().encode('GIF89a....');
+        const webpBytes = new TextEncoder().encode('RIFF1234WEBP....');
+        const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)<\/script></svg>');
+        const bomXmlBytes = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode('<?xml version="1.0"?><svg/>')]);
+        const htmlBytes = new TextEncoder().encode('<!DOCTYPE html><html><body>hi</body></html>');
+        const heicBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63]);
+
+        assert(detectImageMimeFromBytes(pngBytes) === 'image/png', 'PNG detection failed');
+        assert(detectImageMimeFromBytes(jpegBytes) === 'image/jpeg', 'JPEG detection failed');
+        assert(detectImageMimeFromBytes(gif87Bytes) === 'image/gif', 'GIF87a detection failed');
+        assert(detectImageMimeFromBytes(gif89Bytes) === 'image/gif', 'GIF89a detection failed');
+        assert(detectImageMimeFromBytes(webpBytes) === 'image/webp', 'WebP detection failed');
+        assert(detectImageMimeFromBytes(svgBytes) === null, 'SVG must return null');
+        assert(detectImageMimeFromBytes(htmlBytes) === null, 'HTML must return null');
+
+        const fakePngBlob = new Blob([svgBytes], { type: 'image/png' });
+        assert((await detectImageMimeFromBlob(fakePngBlob)) === null, 'Disguised SVG blob must return null');
+        assert((await isSvgOrMarkupFile(fakePngBlob)) === true, 'Disguised SVG must be detected as markup');
+        assert((await isSvgOrMarkupFile(new Blob([bomXmlBytes], { type: 'image/png' }))) === true, 'BOM+XML must be detected');
+        assert((await isSvgOrMarkupFile(new Blob([htmlBytes], { type: 'image/jpeg' }))) === true, 'HTML disguised as JPEG must be detected');
+        assert((await isSvgOrMarkupFile(new Blob([pngBytes], { type: 'image/png' }))) === false, 'Valid PNG must not be flagged as markup');
+        assert((await isSvgOrMarkupFile(new Blob([heicBytes], { type: 'image/heic' }))) === false, 'Valid HEIC must not be flagged as markup');
+      });
+
+      // 3. sanitizeSafeId, escapeCssAttrValue, sanitizeFileName & deterministic backup ID mapping
+      await runTest('3. sanitizeSafeId, escapeCssAttrValue, sanitizeFileName & deterministic IDs', async () => {
+        const cleanA = sanitizeSafeId('img"1/../../x');
+        const cleanB = sanitizeSafeId('img"1/../../x');
+        assert(cleanA === cleanB, 'sanitizeSafeId must be deterministic');
+        assert(/^[a-zA-Z0-9_-]{1,128}$/.test(cleanA), 'sanitizeSafeId must match strict regex');
+
+        const escaped = escapeCssAttrValue('a"] , body');
+        const div = document.createElement('div');
+        div.innerHTML = '';
+        const child = document.createElement('span');
+        child.setAttribute('data-block-id', 'a"] , body');
+        div.appendChild(child);
+        const found = div.querySelector(`[data-block-id="${escaped}"]`);
+        assert(found === child, 'escapeCssAttrValue must safely match attribute selector without throwing');
+
+        const fnTraversal = sanitizeFileName('../../etc/passwd', { ext: 'md' });
+        assert(!fnTraversal.includes('..') && !fnTraversal.includes('/') && !fnTraversal.includes('\\'), `Unsafe traversal filename: ${fnTraversal}`);
+        assert(fnTraversal.endsWith('.md'), 'Should end with .md');
+
+        const fnCon = sanitizeFileName('CON', { ext: 'md' });
+        assert(!/^CON(\.|$)/i.test(fnCon), `Windows reserved CON not guarded: ${fnCon}`);
+
+        const fnNul = sanitizeFileName('nul.md', { ext: 'md' });
+        assert(!/^NUL(\.|$)/i.test(fnNul), `Windows reserved nul.md not guarded: ${fnNul}`);
+
+        const fnCtrl = sanitizeFileName('hello\x00\x1fworld\x7f', { ext: 'webp' });
+        assert(!/[\x00-\x1f\x7f]/.test(fnCtrl), `Control chars not stripped: ${fnCtrl}`);
+
+        const dirtyBackup = {
+          app: 'LiteMemo',
+          version: 1,
+          notes: [
+            {
+              id: 'note"1',
+              title: 'Dirty ID Test',
+              blocks: [
+                { id: 'blk"1', type: 'image', imageId: 'img"1' },
+              ],
+            },
+          ],
+          images: [
+            {
+              id: 'img"1',
+              noteId: 'note"1',
+              dataUrl: `data:image/png;base64,${VALID_PNG_B64}`,
+            },
+          ],
+        };
+        const validated = validateBackupPayload(dirtyBackup);
+        assert(validated.notes.length === 1 && validated.images.length === 1, 'Dirty ID backup should sanitize cleanly');
+        assert(
+          validated.notes[0].blocks[0].imageId === validated.images[0].id,
+          'Block imageId and images[].id must map to exact same clean ID'
+        );
+        assert(
+          validated.notes[0].id === validated.images[0].noteId,
+          'Note id and images[].noteId must map to exact same clean ID'
+        );
+        assert(/^[a-zA-Z0-9_-]{1,128}$/.test(validated.notes[0].blocks[0].id), 'Sanitized block id invalid');
+
+        const noteSan = sanitizeNote({ id: 'n/1', blocks: [{ id: 'b]1', type: 'paragraph', text: 'hi' }] });
+        assert(noteSan && /^[a-zA-Z0-9_-]+$/.test(noteSan.id), 'sanitizeNote id invalid');
+      });
+
+      // 4. extractSafeUrls
+      await runTest('4. extractSafeUrls blocks non-HTTP(S) and embedded credentials', async () => {
+        const urls = extractSafeUrls(
+          'Visit https://example.com/path and http://sub.example.org/test).',
+          'Bad: javascript:alert(1) data:text/html,hi https://user:pass@evil.com/login https://user@evil.org/a'
+        );
+        assert(urls.length === 2, `Expected 2 safe URLs, got ${urls.length}`);
+        assert(urls[0].href === 'https://example.com/path', 'First URL mismatch');
+        assert(urls[1].href === 'http://sub.example.org/test', 'Second URL mismatch');
+        assert(!urls.some((u) => u.href.includes('evil')), 'Credential URLs must be rejected');
+      });
+
+      // 5. validateBackupPayload magic-byte enforcement
+      await runTest('5. validateBackupPayload rejects fake PNG containing SVG/HTML, keeps real PNG', async () => {
+        const fakeSvgB64 = btoa('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)<\/script></svg>');
+        const payload = {
+          app: 'LiteMemo',
+          version: 1,
+          notes: [{ id: 'n1', title: 't', blocks: [{ id: 'b1', type: 'paragraph', text: 'ok' }] }],
+          images: [
+            { id: 'img_fake', noteId: 'n1', dataUrl: `data:image/png;base64,${fakeSvgB64}` },
+            { id: 'img_real', noteId: 'n1', dataUrl: `data:image/png;base64,${VALID_PNG_B64}` },
+          ],
+        };
+        const res = validateBackupPayload(payload);
+        assert(res.skippedImages === 1, `Expected skippedImages === 1, got ${res.skippedImages}`);
+        assert(res.images.length === 1, `Expected images.length === 1, got ${res.images.length}`);
+        assert(res.images[0].id === 'img_real', 'Valid PNG should be preserved');
+        assert(res.images[0].mimeType === 'image/png', 'Detected MIME should be image/png');
+      });
+
+      // 6. validateImageDimensions & assertBackupFileSize
+      await runTest('6. validateImageDimensions & assertBackupFileSize boundaries', async () => {
+        assert(MAX_BACKUP_JSON_BYTES === 100 * 1024 * 1024, 'MAX_BACKUP_JSON_BYTES mismatch');
+        assert(MAX_FOLDER_MANIFEST_BYTES === 20 * 1024 * 1024, 'MAX_FOLDER_MANIFEST_BYTES mismatch');
+        assert(MAX_INPUT_IMAGE_BYTES === 50 * 1024 * 1024, 'MAX_INPUT_IMAGE_BYTES mismatch');
+        assert(MAX_IMAGE_PIXELS === 50000000, 'MAX_IMAGE_PIXELS mismatch');
+
+        validateImageDimensions(1920, 1080);
+        validateImageDimensions(10000, 5000); // 50M exact
+        assertThrows(() => validateImageDimensions(0, 100), 'width <= 0');
+        assertThrows(() => validateImageDimensions(100, -1), 'height <= 0');
+        assertThrows(() => validateImageDimensions(20001, 100), 'width > 20000');
+        assertThrows(() => validateImageDimensions(100, 20001), 'height > 20000');
+        assertThrows(() => validateImageDimensions(10000, 5001), 'pixels > 50M');
+        assertThrows(() => validateImageDimensions(NaN, 100), 'NaN width');
+
+        assertBackupFileSize({ size: 1024 }, 2048, '테스트 파일');
+        assertThrows(() => assertBackupFileSize(null, 2048), 'null file');
+        assertThrows(() => assertBackupFileSize({ size: 0 }, 2048), '0-byte file');
+        assertThrows(() => assertBackupFileSize({ size: 2049 }, 2048), 'oversized file');
+      });
+
+      const summary = failed === 0 ? 'ALL_SECURITY_TESTS_PASSED' : `SECURITY_TESTS_FAILED (${failed})`;
+      lines.push('');
+      lines.push(`Passed: ${passed}, Failed: ${failed}`);
+      lines.push(summary);
+
+      document.getElementById('output').textContent = lines.join('\n');
+      document.title = failed === 0 ? 'PASS' : 'FAIL';
+      window.__TEST_RESULT__ = { passed, failed, summary, lines };
+    }
+
+    main().catch((err) => {
+      document.getElementById('output').textContent = `[FAIL] Fatal error: ${err?.stack || err}`;
+      document.title = 'FAIL';
+      window.__TEST_RESULT__ = { passed, failed: failed + 1, summary: 'FATAL', error: String(err) };
+    });
+  </script>
+</body>
+</html>

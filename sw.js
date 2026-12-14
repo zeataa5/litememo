@@ -1,10 +1,11 @@
-const CACHE_NAME = 'litememo-v14';
+const CACHE_NAME = 'litememo-v15';
 const ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
   './css/style.css',
   './js/app.js',
+  './js/security.js',
   './js/db.js',
   './js/backupValidator.js',
   './js/localFileBackup.js',
@@ -37,6 +38,18 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  let url;
+  try {
+    url = new URL(event.request.url);
+  } catch {
+    return;
+  }
+  if (
+    url.origin !== self.location.origin ||
+    (url.protocol !== 'http:' && url.protocol !== 'https:')
+  ) {
+    return;
+  }
   event.respondWith(
     fetch(event.request)
       .then((res) => {

@@ -5,7 +5,13 @@
 import { store, NOTE_TEMPLATES, noteToMarkdown, noteToPlainText } from './store.js';
 import { getStorageAdapter } from './db.js';
 import { isCapacitorNative } from './storage/index.js';
-import { bindNativeBackButton, copyTextToClipboard, shareOrCopyText } from './nativeBridge.js';
+import {
+  bindNativeBackButton,
+  cleanupNativeShareCache,
+  copyTextToClipboard,
+  shareOrCopyText,
+} from './nativeBridge.js';
+import { sanitizeFileName } from './security.js';
 import { BlockEditor } from './editor.js';
 import { KeyboardToolbar } from './toolbar.js';
 import { SidebarDrawer } from './sidebar.js';
@@ -132,14 +138,13 @@ function downloadMarkdown(note) {
   const md = noteToMarkdown(note);
   const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
-  const safeName = (note.title || 'memo-lite').replace(/[\\/:*?"<>|]/g, '').trim() || 'memo-lite';
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${safeName}.md`;
+  a.download = sanitizeFileName(note.title, { fallback: 'memo-lite', ext: 'md' });
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast('Markdown(.md) 파일로 내보냈습니다.');
 }
 
@@ -230,6 +235,14 @@ async function bootstrap() {
       folderConflictOverwriteBtn: document.getElementById('folderConflictOverwriteBtn'),
       folderConflictCancelBtn: document.getElementById('folderConflictCancelBtn'),
       backupBtn: document.getElementById('backupJsonBtn'),
+      backupPasswordModal: document.getElementById('backupPasswordModal'),
+      backupPasswordTitle: document.getElementById('backupPasswordTitle'),
+      backupPasswordDesc: document.getElementById('backupPasswordDesc'),
+      backupPasswordInput: document.getElementById('backupPasswordInput'),
+      backupPasswordError: document.getElementById('backupPasswordError'),
+      backupPasswordPrimaryBtn: document.getElementById('backupPasswordPrimaryBtn'),
+      backupPasswordPlainBtn: document.getElementById('backupPasswordPlainBtn'),
+      backupPasswordCancelBtn: document.getElementById('backupPasswordCancelBtn'),
       restoreBtn: document.getElementById('restoreJsonBtn'),
       restoreInput: document.getElementById('restoreJsonInput'),
       restoreModal: document.getElementById('restoreModal'),
@@ -404,8 +417,29 @@ async function bootstrap() {
     }
   });
 
-  // Global keyboard shortcuts (Ctrl/Cmd + S, Ctrl/Cmd + Z, Ctrl/Cmd + Shift + Z)
+  // Global keyboard shortcuts (Escape for modals, Ctrl/Cmd + S, Ctrl/Cmd + Z, Ctrl/Cmd + Shift + Z)
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const backupPasswordModal = document.getElementById('backupPasswordModal');
+      if (backupPasswordModal && !backupPasswordModal.hidden && !sidebar.passwordModalBusy) {
+        sidebar.closeBackupPasswordModal();
+        return;
+      }
+      const restoreModal = document.getElementById('restoreModal');
+      if (restoreModal && !restoreModal.hidden) {
+        sidebar.closeRestoreModal();
+        return;
+      }
+      const folderConflictModal = document.getElementById('folderConflictModal');
+      if (folderConflictModal && !folderConflictModal.hidden) {
+        document.getElementById('folderConflictCancelBtn')?.click();
+        return;
+      }
+      if (templateModal && !templateModal.hidden) {
+        templateModal.hidden = true;
+        return;
+      }
+    }
     const mod = e.ctrlKey || e.metaKey;
     if (!mod) return;
     if (e.key.toLowerCase() === 's') {
@@ -511,6 +545,11 @@ async function bootstrap() {
         editor.closeLightbox();
         return true;
       }
+      const backupPasswordModal = document.getElementById('backupPasswordModal');
+      if (backupPasswordModal && !backupPasswordModal.hidden) {
+        if (!sidebar.passwordModalBusy) sidebar.closeBackupPasswordModal();
+        return true;
+      }
       const restoreModal = document.getElementById('restoreModal');
       if (restoreModal && !restoreModal.hidden) {
         sidebar.closeRestoreModal();
@@ -548,6 +587,9 @@ async function bootstrap() {
 
   // Native Capacitor lifecycle hook: flush immediately when app goes to background
   const cap = typeof window !== 'undefined' ? window.Capacitor : null;
+  if (isCapacitorNative(cap)) {
+    cleanupNativeShareCache().catch(() => {});
+  }
   if (isCapacitorNative(cap) && typeof cap?.Plugins?.App?.addListener === 'function') {
     cap.Plugins.App.addListener('appStateChange', ({ isActive }) => {
       if (!isActive && store.dirty) {

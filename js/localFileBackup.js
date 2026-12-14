@@ -19,6 +19,11 @@ import {
   MAX_IMAGE_BYTES,
   validateFolderNotesManifest,
 } from './backupValidator.js';
+import {
+  MAX_FOLDER_MANIFEST_BYTES,
+  assertBackupFileSize,
+  detectImageMimeFromBlob,
+} from './security.js';
 import { isCapacitorNative } from './storage/index.js';
 import { recordBackup } from './persistence.js';
 
@@ -347,6 +352,7 @@ async function hasExistingFolderBackup(dirHandle) {
 async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
   const manifestHandle = await dirHandle.getFileHandle(MANIFEST_FILENAME);
   const manifestFile = await manifestHandle.getFile();
+  assertBackupFileSize(manifestFile, MAX_FOLDER_MANIFEST_BYTES, '폴더 백업 매니페스트');
   const parsed = JSON.parse(await manifestFile.text());
   const validated = validateFolderNotesManifest(parsed);
 
@@ -417,15 +423,16 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
         skippedImages += 1;
         continue;
       }
-      const detectedMime =
-        file.type && ALLOWED_IMAGE_MIMES.has(file.type.toLowerCase())
-          ? file.type.toLowerCase()
-          : imgMeta.mimeType;
-      const blob = file.type === detectedMime ? file : file.slice(0, file.size, detectedMime);
+      const realMime = await detectImageMimeFromBlob(file);
+      if (!realMime || !ALLOWED_IMAGE_MIMES.has(realMime)) {
+        skippedImages += 1;
+        continue;
+      }
+      const blob = file.type === realMime ? file : file.slice(0, file.size, realMime);
       imageRecords.push({
         id: imgMeta.id,
         noteId: imgMeta.noteId,
-        mimeType: detectedMime,
+        mimeType: realMime,
         originalSize: Math.max(file.size, imgMeta.originalSize),
         compressedSize: file.size,
         width: imgMeta.width,

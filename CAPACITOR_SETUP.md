@@ -12,7 +12,13 @@
 PC에 Node.js나 Android Studio를 설치하지 않아도, `main` 브랜치에 푸시되거나 GitHub **Actions → Build Android APK → Run workflow**를 실행하면 자동으로 `.apk`가 생성됩니다.
 
 - **바로 설치하기 (권장):** GitHub 저장소의 **Releases → `android-latest`** 에서 `memo-lite-android.apk`를 스마트폰으로 직접 내려받아 설치하세요.
-- **덮어쓰기 업데이트 지원:** CI는 GitHub Secret(`ANDROID_DEBUG_KEYSTORE_BASE64`)에 등록된 고정 서명 키와 실행 번호 기반 `versionCode` 증가를 사용하므로, 추후 새 APK를 기존 앱 위에 덮어쓰기 설치해도 저장된 메모와 사진이 그대로 유지됩니다.
+- **Release APK (`android:debuggable="false"`) & 덮어쓰기 업데이트 지원:** CI는 `./gradlew assembleRelease`로 릴리스 APK를 빌드하고 `zipalign`·`apksigner`로 서명·검증합니다(`aapt2 dump badging`으로 `application-debuggable` 미포함 검증).
+  - **기본 호환 모드:** 전용 릴리스 시크릿이 없으면 기존 `ANDROID_DEBUG_KEYSTORE_BASE64` 고정 키로 릴리스 APK를 서명하므로, 기존에 설치된 앱을 삭제하지 않고 덮어쓰기 설치해도 저장된 메모와 사진이 그대로 유지되면서 `debuggable=false` 보안이 적용됩니다.
+  - **전용 릴리스 키스토어 전환 방법 (선택):** 추후 Google Play 배포나 별도 릴리스 키로 전환하려면 저장소의 **Settings → Secrets and variables → Actions**에 아래 4개 시크릿을 모두 등록하세요. (`ANDROID_RELEASE_KEYSTORE_BASE64`가 설정되면 나머지 3개도 필수이며, 키가 바뀌면 기존 설치 앱은 백업 후 재설치가 필요합니다.)
+    - `ANDROID_RELEASE_KEYSTORE_BASE64`: JKS/PKCS12 키스토어 파일의 Base64 문자열
+    - `ANDROID_RELEASE_STORE_PASSWORD`: 키스토어 비밀번호
+    - `ANDROID_RELEASE_KEY_ALIAS`: 서명 키 별칭(alias)
+    - `ANDROID_RELEASE_KEY_PASSWORD`: 서명 키 비밀번호
 - **워크플로 아티팩트:** 각 실행의 **Actions → Artifacts (`memo-lite-android-apk`)**에서도 30일간 다운로드할 수 있습니다.
 
 ---
@@ -60,6 +66,7 @@ npm run cap:open:ios
   - `android:allowBackup="false"`
   - `android:fullBackupContent="false"`
   - `android:dataExtractionRules="@xml/data_extraction_rules"` (`cloud-backup`·`device-transfer` 모두 DB/파일 제외)
+  - `android:usesCleartextTraffic="false"` (평문 HTTP 트래픽 차단)
 - **배경:** Android Auto Backup은 앱당 **25MB 용량 제한**이 있으며, Android 12+에서는 `allowBackup="false"`만으로 기기 간 전송(device-to-device transfer)이 차단되지 않습니다. `@capacitor-community/sqlite` 공식 문서에서도 `allowBackup="false"`와 `dataExtractionRules` 설정을 함께 권장합니다.
 - **권장 백업 방법:** 기기 이전이나 백업이 필요할 때는 앱 내 사이드바의 **JSON 백업** 기능을 사용하세요.
 

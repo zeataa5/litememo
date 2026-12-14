@@ -7,6 +7,14 @@
 import { store, extractNotePreview, countChecklistStats } from './store.js';
 import { exportBackupStream, importBackupJSON } from './db.js';
 import { validateBackupPayload } from './backupValidator.js';
+import {
+  MAX_BACKUP_JSON_BYTES,
+  assertBackupFileSize,
+  decryptBackupEnvelope,
+  encryptBackupText,
+  isEncryptedBackupEnvelope,
+  supportsBackupEncryption,
+} from './security.js';
 import { isCapacitorNative } from './storage/index.js';
 import { formatBytes } from './imageCompressor.js';
 import {
@@ -45,6 +53,9 @@ export class SidebarDrawer {
     this.isOpen = false;
     this._statsDirty = true;
     this.pendingRestorePayload = null;
+    this.pendingEncryptedPayload = null;
+    this.passwordModalMode = null; // 'export' | 'decrypt' | null
+    this.passwordModalBusy = false;
     this.deferredInstallPrompt = null;
     this.bindEvents();
     this.bindInstallPromptEvents();
@@ -93,77 +104,36 @@ export class SidebarDrawer {
       this.callbacks.onToast?.(`휴지통에서 메모 ${removed}개를 영구 삭제했습니다.`);
     });
 
-    // JSON Backup export
-    this.el.backupBtn.addEventListener('click', async () => {
-      try {
-        if (store.dirty) await store.flushSave('백업 전 저장');
-        this.callbacks.onToast?.('JSON 백업 파일 생성 중…');
+    // JSON Backup export (opens password choice modal)
+    this.el.backupBtn.addEventListener('click', () => {
+      if (this.el.backupPasswordModal) {
+        this.openBackupPasswordModal('export');
+      } else {
+        this.executeJsonBackup({ encrypt: false });
+      }
+    });
 
-        const now = new Date();
-        const pad = (n) => String(n).padStart(2, '0');
-        const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
-        const fileName = `memo-lite-backup-${stamp}.json`;
-
-        let result;
-        const cap = typeof window !== 'undefined' ? window.Capacitor : null;
-        if (isCapacitorNative(cap) && cap?.Plugins?.Filesystem && cap?.Plugins?.Share) {
-          let writtenUri = null;
-          let isFirstChunk = true;
-          try {
-            result = await exportBackupStream(async (chunk) => {
-              if (isFirstChunk) {
-                isFirstChunk = false;
-                const written = await cap.Plugins.Filesystem.writeFile({
-                  path: fileName,
-                  data: chunk,
-                  directory: 'CACHE',
-                  encoding: 'utf8',
-                });
-                writtenUri = written.uri;
-              } else {
-                await cap.Plugins.Filesystem.appendFile({
-                  path: fileName,
-                  data: chunk,
-                  directory: 'CACHE',
-                  encoding: 'utf8',
-                });
-              }
-            });
-          } catch (streamErr) {
-            if (!isFirstChunk) {
-              cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(() => {});
-            }
-            throw streamErr;
-          }
-          await cap.Plugins.Share.share({
-            title: fileName,
-            url: writtenUri,
-            dialogTitle: '메모 라이트 JSON 백업 내보내기',
-          });
-        } else {
-          const parts = [];
-          result = await exportBackupStream((chunk) => {
-            parts.push(new Blob([chunk]));
-          });
-          const blob = new Blob(parts, { type: 'application/json;charset=utf-8' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = fileName;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          URL.revokeObjectURL(url);
-        }
-        recordBackup();
-        this.refreshPersistStatus();
-
-        this.callbacks.onToast?.(
-          `백업 완료 · 메모 ${result.notesCount}개, 이미지 ${result.imagesCount}장`
-        );
-      } catch (err) {
-        console.error(err);
-        this.callbacks.onToast?.('JSON 백업 중 오류가 발생했습니다.');
+    // Backup password modal events
+    this.el.backupPasswordPrimaryBtn?.addEventListener('click', () => {
+      this.handleBackupPasswordPrimary();
+    });
+    this.el.backupPasswordPlainBtn?.addEventListener('click', () => {
+      if (this.passwordModalBusy || this.passwordModalMode !== 'export') return;
+      this.closeBackupPasswordModal();
+      this.executeJsonBackup({ encrypt: false });
+    });
+    this.el.backupPasswordCancelBtn?.addEventListener('click', () => {
+      if (!this.passwordModalBusy) this.closeBackupPasswordModal();
+    });
+    this.el.backupPasswordModal?.addEventListener('click', (e) => {
+      if (e.target === this.el.backupPasswordModal && !this.passwordModalBusy) {
+        this.closeBackupPasswordModal();
+      }
+    });
+    this.el.backupPasswordInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        this.handleBackupPasswordPrimary();
       }
     });
 
@@ -177,17 +147,15 @@ export class SidebarDrawer {
       const file = e.target.files?.[0];
       if (!file) return;
       try {
+        assertBackupFileSize(file, MAX_BACKUP_JSON_BYTES, 'JSON 백업 파일');
         const text = await file.text();
         const parsed = JSON.parse(text);
-        const validated = validateBackupPayload(parsed);
-        this.pendingRestorePayload = parsed;
-        const skippedParts = [];
-        if (validated.skippedNotes > 0) skippedParts.push(`메모 ${validated.skippedNotes}개`);
-        if (validated.skippedImages > 0) skippedParts.push(`이미지 ${validated.skippedImages}장`);
-        const skippedNote =
-          skippedParts.length > 0 ? ` (유효하지 않은 ${skippedParts.join(', ')} 제외)` : '';
-        this.el.restoreSummary.textContent = `메모 ${validated.notes.length}개와 압축 이미지 ${validated.images.length}장이 포함된 백업 파일입니다.${skippedNote} 복원 방식을 선택해 주세요.`;
-        this.el.restoreModal.hidden = false;
+        if (isEncryptedBackupEnvelope(parsed)) {
+          this.pendingEncryptedPayload = parsed;
+          this.openBackupPasswordModal('decrypt');
+          return;
+        }
+        this.openRestoreConfirmForPayload(parsed);
       } catch (err) {
         console.error(err);
         const msg =
@@ -415,6 +383,307 @@ export class SidebarDrawer {
       btn.textContent = `클릭해 재연결 · ${status.name}`;
       if (restoreBtn) restoreBtn.hidden = true;
       unlinkBtn.hidden = false;
+    }
+  }
+
+  openRestoreConfirmForPayload(payload) {
+    const validated = validateBackupPayload(payload);
+    this.pendingRestorePayload = payload;
+    const skippedParts = [];
+    if (validated.skippedNotes > 0) skippedParts.push(`메모 ${validated.skippedNotes}개`);
+    if (validated.skippedImages > 0) skippedParts.push(`이미지 ${validated.skippedImages}장`);
+    const skippedNote =
+      skippedParts.length > 0 ? ` (유효하지 않은 ${skippedParts.join(', ')} 제외)` : '';
+    this.el.restoreSummary.textContent = `메모 ${validated.notes.length}개와 압축 이미지 ${validated.images.length}장이 포함된 백업 파일입니다.${skippedNote} 복원 방식을 선택해 주세요.`;
+    this.el.restoreModal.hidden = false;
+  }
+
+  openBackupPasswordModal(mode) {
+    const modal = this.el.backupPasswordModal;
+    if (!modal) return;
+    this.passwordModalMode = mode;
+    this.passwordModalBusy = false;
+
+    const cryptoAvailable = supportsBackupEncryption();
+    const input = this.el.backupPasswordInput;
+    const errEl = this.el.backupPasswordError;
+    const primaryBtn = this.el.backupPasswordPrimaryBtn;
+    const plainBtn = this.el.backupPasswordPlainBtn;
+
+    if (input) {
+      input.value = '';
+      input.disabled = false;
+    }
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.hidden = true;
+    }
+    if (primaryBtn) primaryBtn.disabled = false;
+    if (plainBtn) plainBtn.disabled = false;
+    if (this.el.backupPasswordCancelBtn) this.el.backupPasswordCancelBtn.disabled = false;
+
+    if (mode === 'export') {
+      if (this.el.backupPasswordTitle) {
+        this.el.backupPasswordTitle.textContent = 'JSON 백업';
+      }
+      if (cryptoAvailable) {
+        if (this.el.backupPasswordDesc) {
+          this.el.backupPasswordDesc.textContent =
+            '비밀번호를 입력하면 AES-256-GCM으로 암호화해 백업합니다. 비밀번호를 잊으면 복원할 수 없습니다.';
+        }
+        if (input) {
+          input.hidden = false;
+          input.placeholder = '암호화 비밀번호 (4자 이상)';
+        }
+        if (primaryBtn) {
+          primaryBtn.hidden = false;
+          primaryBtn.textContent = '비밀번호로 암호화 백업';
+        }
+      } else {
+        if (this.el.backupPasswordDesc) {
+          this.el.backupPasswordDesc.textContent =
+            '현재 환경은 암호화 백업(Web Crypto API)을 지원하지 않아 일반 평문 백업만 사용할 수 있습니다.';
+        }
+        if (input) input.hidden = true;
+        if (primaryBtn) primaryBtn.hidden = true;
+      }
+      if (plainBtn) {
+        plainBtn.hidden = false;
+        plainBtn.textContent = '일반 평문 백업';
+      }
+    } else {
+      if (this.el.backupPasswordTitle) {
+        this.el.backupPasswordTitle.textContent = '암호화된 JSON 백업 복원';
+      }
+      if (this.el.backupPasswordDesc) {
+        this.el.backupPasswordDesc.textContent = cryptoAvailable
+          ? '암호화된 백업 파일입니다. 백업 시 설정한 비밀번호를 입력해 주세요.'
+          : '현재 환경은 암호화 백업 복호화(Web Crypto API)를 지원하지 않습니다.';
+      }
+      if (input) {
+        input.hidden = !cryptoAvailable;
+        input.placeholder = '백업 비밀번호 입력';
+      }
+      if (primaryBtn) {
+        primaryBtn.hidden = !cryptoAvailable;
+        primaryBtn.textContent = '복호화하여 복원';
+      }
+      if (plainBtn) plainBtn.hidden = true;
+    }
+
+    modal.hidden = false;
+    if (input && !input.hidden) {
+      setTimeout(() => input.focus(), 40);
+    }
+  }
+
+  closeBackupPasswordModal() {
+    if (this.el.backupPasswordInput) {
+      this.el.backupPasswordInput.value = '';
+    }
+    if (this.el.backupPasswordError) {
+      this.el.backupPasswordError.textContent = '';
+      this.el.backupPasswordError.hidden = true;
+    }
+    if (this.el.backupPasswordModal) {
+      this.el.backupPasswordModal.hidden = true;
+    }
+    this.passwordModalMode = null;
+    this.passwordModalBusy = false;
+    this.pendingEncryptedPayload = null;
+  }
+
+  setBackupPasswordError(message) {
+    if (!this.el.backupPasswordError) return;
+    this.el.backupPasswordError.textContent = message;
+    this.el.backupPasswordError.hidden = !message;
+  }
+
+  setBackupPasswordBusy(busy) {
+    this.passwordModalBusy = busy;
+    if (this.el.backupPasswordInput) this.el.backupPasswordInput.disabled = busy;
+    if (this.el.backupPasswordPrimaryBtn) this.el.backupPasswordPrimaryBtn.disabled = busy;
+    if (this.el.backupPasswordPlainBtn) this.el.backupPasswordPlainBtn.disabled = busy;
+    if (this.el.backupPasswordCancelBtn) this.el.backupPasswordCancelBtn.disabled = busy;
+  }
+
+  async handleBackupPasswordPrimary() {
+    if (this.passwordModalBusy || !this.passwordModalMode) return;
+    const password = this.el.backupPasswordInput?.value || '';
+
+    if (this.passwordModalMode === 'export') {
+      if (password.length < 4) {
+        this.setBackupPasswordError('비밀번호는 4자 이상 입력해 주세요.');
+        this.el.backupPasswordInput?.focus();
+        return;
+      }
+      this.setBackupPasswordError('');
+      this.closeBackupPasswordModal();
+      await this.executeJsonBackup({ encrypt: true, password });
+      return;
+    }
+
+    if (this.passwordModalMode === 'decrypt') {
+      if (!password) {
+        this.setBackupPasswordError('비밀번호를 입력해 주세요.');
+        this.el.backupPasswordInput?.focus();
+        return;
+      }
+      const envelope = this.pendingEncryptedPayload;
+      if (!envelope) {
+        this.closeBackupPasswordModal();
+        return;
+      }
+      this.setBackupPasswordError('');
+      this.setBackupPasswordBusy(true);
+      try {
+        const decrypted = await decryptBackupEnvelope(envelope, password);
+        this.closeBackupPasswordModal();
+        this.openRestoreConfirmForPayload(decrypted);
+      } catch (err) {
+        this.setBackupPasswordBusy(false);
+        this.setBackupPasswordError(
+          err?.message || '비밀번호가 틀렸거나 암호화된 백업 파일이 손상되었습니다.'
+        );
+        this.el.backupPasswordInput?.focus();
+        this.el.backupPasswordInput?.select();
+      }
+    }
+  }
+
+  async executeJsonBackup({ encrypt = false, password = '' } = {}) {
+    try {
+      if (store.dirty) await store.flushSave('백업 전 저장');
+      this.callbacks.onToast?.(
+        encrypt ? '암호화된 JSON 백업 파일 생성 중…' : 'JSON 백업 파일 생성 중…'
+      );
+
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+      const fileName = encrypt
+        ? `memo-lite-backup-${stamp}-encrypted.json`
+        : `memo-lite-backup-${stamp}.json`;
+
+      let result;
+      const cap = typeof window !== 'undefined' ? window.Capacitor : null;
+      const isNativeShare = Boolean(
+        isCapacitorNative(cap) && cap?.Plugins?.Filesystem && cap?.Plugins?.Share
+      );
+
+      if (encrypt) {
+        const chunks = [];
+        result = await exportBackupStream((chunk) => {
+          chunks.push(chunk);
+        });
+        const envelope = await encryptBackupText(chunks.join(''), password);
+        const encryptedJson = JSON.stringify(envelope);
+
+        if (isNativeShare) {
+          let wroteFile = false;
+          try {
+            const written = await cap.Plugins.Filesystem.writeFile({
+              path: fileName,
+              data: encryptedJson,
+              directory: 'CACHE',
+              encoding: 'utf8',
+            });
+            wroteFile = true;
+            await cap.Plugins.Share.share({
+              title: fileName,
+              url: written.uri,
+              dialogTitle: '메모 라이트 암호화 JSON 백업 내보내기',
+            });
+            setTimeout(() => {
+              cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(
+                () => {}
+              );
+            }, 60000);
+          } catch (nativeErr) {
+            if (wroteFile) {
+              cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(
+                () => {}
+              );
+            }
+            throw nativeErr;
+          }
+        } else {
+          const blob = new Blob([encryptedJson], { type: 'application/json;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+      } else if (isNativeShare) {
+        let writtenUri = null;
+        let isFirstChunk = true;
+        try {
+          result = await exportBackupStream(async (chunk) => {
+            if (isFirstChunk) {
+              isFirstChunk = false;
+              const written = await cap.Plugins.Filesystem.writeFile({
+                path: fileName,
+                data: chunk,
+                directory: 'CACHE',
+                encoding: 'utf8',
+              });
+              writtenUri = written.uri;
+            } else {
+              await cap.Plugins.Filesystem.appendFile({
+                path: fileName,
+                data: chunk,
+                directory: 'CACHE',
+                encoding: 'utf8',
+              });
+            }
+          });
+          await cap.Plugins.Share.share({
+            title: fileName,
+            url: writtenUri,
+            dialogTitle: '메모 라이트 JSON 백업 내보내기',
+          });
+          setTimeout(() => {
+            cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(
+              () => {}
+            );
+          }, 60000);
+        } catch (nativeErr) {
+          if (!isFirstChunk) {
+            cap.Plugins.Filesystem.deleteFile({ path: fileName, directory: 'CACHE' }).catch(
+              () => {}
+            );
+          }
+          throw nativeErr;
+        }
+      } else {
+        const parts = [];
+        result = await exportBackupStream((chunk) => {
+          parts.push(new Blob([chunk]));
+        });
+        const blob = new Blob(parts, { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      recordBackup();
+      this.refreshPersistStatus();
+
+      this.callbacks.onToast?.(
+        `${encrypt ? '암호화 백업' : '백업'} 완료 · 메모 ${result.notesCount}개, 이미지 ${result.imagesCount}장`
+      );
+    } catch (err) {
+      console.error(err);
+      this.callbacks.onToast?.(err?.message || 'JSON 백업 중 오류가 발생했습니다.');
     }
   }
 

@@ -6,6 +6,8 @@
   <meta name="theme-color" content="#ffffff" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: capacitor: https://localhost; connect-src 'self' blob: data: capacitor: https://localhost; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';" />
   <title>메모 라이트 — 가벼운 노션 스타일 메모</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./css/style.css" />
@@ -333,6 +335,27 @@
     <div class="lightbox-footer">
       <div id="lightboxInfo" class="lightbox-info"></div>
       <button id="lightboxSaveBtn" type="button" class="lightbox-action-btn">저장 / 공유</button>
+    </div>
+  </div>
+
+  <!-- Encrypted Backup / Restore Password Modal -->
+  <div id="backupPasswordModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="backupPasswordTitle">
+      <h2 id="backupPasswordTitle" class="modal-title">JSON 백업</h2>
+      <p id="backupPasswordDesc" class="modal-desc"></p>
+      <input
+        id="backupPasswordInput"
+        type="password"
+        class="modal-input"
+        placeholder="비밀번호 (4자 이상)"
+        autocomplete="new-password"
+      />
+      <p id="backupPasswordError" class="modal-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button id="backupPasswordPrimaryBtn" type="button" class="modal-btn primary">비밀번호로 암호화 백업</button>
+        <button id="backupPasswordPlainBtn" type="button" class="modal-btn ghost">일반 평문 백업</button>
+        <button id="backupPasswordCancelBtn" type="button" class="modal-btn ghost">취소</button>
+      </div>
     </div>
   </div>
 

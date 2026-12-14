@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: android-apk-${{ github.ref }}
@@ -18,9 +18,11 @@ concurrency:
 
 jobs:
   build-android:
-    name: Build Capacitor Android Debug APK
+    name: Build Capacitor Android Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -41,42 +43,120 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Install npm dependencies
-        run: npm install
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Generate Capacitor Android project & configure native settings
         run: npm run cap:add:android
 
-      - name: Verify Android auto-backup disabled & extraction rules present
+      - name: Verify Android security manifest & extraction rules
         run: |
           grep -q 'android:allowBackup="false"' android/app/src/main/AndroidManifest.xml
+          grep -q 'android:usesCleartextTraffic="false"' android/app/src/main/AndroidManifest.xml
           grep -q 'android:dataExtractionRules="@xml/data_extraction_rules"' android/app/src/main/AndroidManifest.xml
           test -f android/app/src/main/res/xml/data_extraction_rules.xml
 
-      - name: Restore fixed Android signing keystore & bump versionCode
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+      - name: Bump Android versionCode
         run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "Error: ANDROID_DEBUG_KEYSTORE_BASE64 secret is missing. Refusing to build with an ephemeral debug key." >&2
-            exit 1
-          fi
-          mkdir -p "$HOME/.android"
-          printf '%s' "$KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
-          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
-
           sed -i -E "s/(versionCode[[:space:]]+)[0-9]+/\1${GITHUB_RUN_NUMBER}/" android/app/build.gradle
           grep -E -q "versionCode[[:space:]]+${GITHUB_RUN_NUMBER}" android/app/build.gradle
 
-      - name: Build Debug APK
+      - name: Build Release APK (unsigned, debuggable=false)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
 
-      - name: Stage APK artifact
+      - name: Align, sign, and verify Release APK
+        env:
+          RELEASE_KS_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KS_PASS: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASS: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          DEBUG_KS_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
         run: |
+          set -euo pipefail
+
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ ! -f "$UNSIGNED_APK" ]; then
+            echo "Error: Unsigned release APK not found at $UNSIGNED_APK" >&2
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT/build-tools" ]; then
+            echo "Error: Android SDK build-tools directory not found." >&2
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          if [ -z "$BUILD_TOOLS_DIR" ]; then
+            echo "Error: No Android build-tools version installed." >&2
+            exit 1
+          fi
+
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          for tool in "$ZIPALIGN" "$APKSIGNER" "$AAPT2"; do
+            if [ ! -x "$tool" ]; then
+              echo "Error: Required Android SDK tool missing: $tool" >&2
+              exit 1
+            fi
+          done
+
+          if [ -n "$RELEASE_KS_B64" ]; then
+            if [ -z "$RELEASE_KS_PASS" ] || [ -z "$RELEASE_KEY_ALIAS" ] || [ -z "$RELEASE_KEY_PASS" ]; then
+              echo "Error: ANDROID_RELEASE_KEYSTORE_BASE64 is set, but one or more of ANDROID_RELEASE_STORE_PASSWORD, ANDROID_RELEASE_KEY_ALIAS, ANDROID_RELEASE_KEY_PASSWORD are missing." >&2
+              exit 1
+            fi
+            SELECTED_KS_B64="$RELEASE_KS_B64"
+            export KS_PASS="$RELEASE_KS_PASS"
+            KEY_ALIAS="$RELEASE_KEY_ALIAS"
+            export KEY_PASS="$RELEASE_KEY_PASS"
+            echo "Signing Release APK with dedicated ANDROID_RELEASE_KEYSTORE_BASE64."
+          elif [ -n "$DEBUG_KS_B64" ]; then
+            SELECTED_KS_B64="$DEBUG_KS_B64"
+            export KS_PASS="android"
+            KEY_ALIAS="androiddebugkey"
+            export KEY_PASS="android"
+            echo "Signing Release APK with ANDROID_DEBUG_KEYSTORE_BASE64 for in-place upgrade compatibility."
+          else
+            echo "Error: Neither ANDROID_RELEASE_KEYSTORE_BASE64 nor ANDROID_DEBUG_KEYSTORE_BASE64 secret is configured." >&2
+            exit 1
+          fi
+
+          KEYSTORE_PATH="$(mktemp "${RUNNER_TEMP}/litememo-signing-XXXXXX.keystore")"
+          ALIGNED_APK="${RUNNER_TEMP}/app-release-aligned.apk"
+          trap 'rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"' EXIT
+
+          chmod 600 "$KEYSTORE_PATH"
+          printf '%s' "$SELECTED_KS_B64" | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+
           mkdir -p build-artifacts
-          cp android/app/build/outputs/apk/debug/app-debug.apk build-artifacts/memo-lite-android.apk
+          SIGNED_APK="build-artifacts/memo-lite-android.apk"
+
+          "$ZIPALIGN" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KS_PASS \
+            --key-pass env:KEY_PASS \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$APKSIGNER" verify --verbose "$SIGNED_APK"
+
+          if "$AAPT2" dump badging "$SIGNED_APK" | grep -q 'application-debuggable'; then
+            echo "Error: Release APK must not have application-debuggable set!" >&2
+            exit 1
+          fi
+          echo "Verified Release APK signature and confirmed android:debuggable=false."
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
@@ -92,7 +172,7 @@ jobs:
         run: |
           TAG="android-latest"
           TITLE="메모 라이트 Android APK (자동 빌드 #${GITHUB_RUN_NUMBER})"
-          NOTES="커밋 ${GITHUB_SHA::7} 기준 자동 빌드된 Android 설치 파일(APK)입니다. 고정 서명 키와 자동 증가 versionCode(#${GITHUB_RUN_NUMBER})가 적용되어 기존 앱을 삭제하지 않고 덮어쓰기 업데이트해도 저장된 메모가 유지됩니다."
+          NOTES="커밋 ${GITHUB_SHA::7} 기준 자동 빌드된 Android Release 설치 파일(APK, debuggable=false)입니다. 고정 서명 키와 자동 증가 versionCode(#${GITHUB_RUN_NUMBER})가 적용되어 기존 앱을 삭제하지 않고 덮어쓰기 업데이트해도 저장된 메모가 유지됩니다."
 
           git tag -f "$TAG" "$GITHUB_SHA"
           git push -f origin "refs/tags/$TAG"
