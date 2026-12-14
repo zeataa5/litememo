@@ -570,6 +570,12 @@ button {
   color: var(--amber);
 }
 
+.sidebar-protect-btn[data-state='error'] {
+  color: var(--danger);
+  border-color: rgba(217, 65, 65, 0.25);
+  background: var(--danger-soft);
+}
+
 .local-backup-row {
   display: flex;
   align-items: center;

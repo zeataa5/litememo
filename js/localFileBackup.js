@@ -1,36 +1,48 @@
 /**
- * Local File Auto-Mirroring Backup via the File System Access API (`showSaveFilePicker`).
+ * Incremental Folder Auto-Backup via the File System Access API (`showDirectoryPicker`).
  *
- * Allows desktop/supported web browsers to link a real `.json` file on disk
- * (including OneDrive / iCloud Drive / Google Drive synced folders) and
- * stream-mirror every saved state automatically, protecting against browser
- * IndexedDB eviction.
+ * Stores notes in `<dir>/notes.json` (lightweight JSON, zero base64 blobs)
+ * and compressed images individually in `<dir>/images/<id>.<ext>`.
  *
- * Persists the `FileSystemFileHandle` in a dedicated `LiteMemoHandlesDB`
- * database so `LiteMemoDB` schema stays untouched.
+ * Subsequent saves only rewrite `notes.json` and any newly added or changed
+ * images, while removing stale image files that are no longer referenced.
  */
 
-import { exportBackupStream } from './db.js';
+import {
+  getAllNotes,
+  getImageRecord,
+  importFolderBackupData,
+  listImageMeta,
+} from './db.js';
+import {
+  ALLOWED_IMAGE_MIMES,
+  MAX_IMAGE_BYTES,
+  validateFolderNotesManifest,
+} from './backupValidator.js';
 import { isCapacitorNative } from './storage/index.js';
 import { recordBackup } from './persistence.js';
 
 const HANDLE_DB_NAME = 'LiteMemoHandlesDB';
 const HANDLE_DB_VERSION = 1;
 const STORE_HANDLES = 'handles';
-const AUTO_BACKUP_HANDLE_KEY = 'autoBackupFile';
+const AUTO_BACKUP_DIR_KEY = 'autoBackupDir';
 const LAST_MIRROR_TS_KEY = 'litememo_last_file_mirror_at';
+const IMAGES_SUBDIR = 'images';
+const MANIFEST_FILENAME = 'notes.json';
 
 let handleDbPromise = null;
 let mirrorTimer = null;
 let activeMirrorPromise = null;
 let drainWaiter = false;
 let unlinkGeneration = 0;
-let queuedCallback = null;
+let lastMirrorError = '';
+let queuedOnMirrored = null;
+let queuedOnError = null;
 
 export function supportsLocalFileBackup() {
   return (
     typeof window !== 'undefined' &&
-    typeof window.showSaveFilePicker === 'function' &&
+    typeof window.showDirectoryPicker === 'function' &&
     !isCapacitorNative()
   );
 }
@@ -91,12 +103,14 @@ function openHandleDB() {
 async function readSavedHandle() {
   try {
     const db = await openHandleDB();
-    return await new Promise((resolve, reject) => {
+    const handle = await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_HANDLES, 'readonly');
-      const req = tx.objectStore(STORE_HANDLES).get(AUTO_BACKUP_HANDLE_KEY);
+      const req = tx.objectStore(STORE_HANDLES).get(AUTO_BACKUP_DIR_KEY);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
     });
+    if (!handle || handle.kind !== 'directory') return null;
+    return handle;
   } catch {
     return null;
   }
@@ -106,7 +120,7 @@ async function saveHandle(handle) {
   const db = await openHandleDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_HANDLES, 'readwrite');
-    tx.objectStore(STORE_HANDLES).put(handle, AUTO_BACKUP_HANDLE_KEY);
+    tx.objectStore(STORE_HANDLES).put(handle, AUTO_BACKUP_DIR_KEY);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
@@ -118,7 +132,7 @@ async function deleteSavedHandle() {
     const db = await openHandleDB();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_HANDLES, 'readwrite');
-      tx.objectStore(STORE_HANDLES).delete(AUTO_BACKUP_HANDLE_KEY);
+      tx.objectStore(STORE_HANDLES).delete(AUTO_BACKUP_DIR_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
@@ -128,83 +142,282 @@ async function deleteSavedHandle() {
   }
 }
 
-async function queryReadWritePermission(handle) {
+async function queryDirectoryPermission(handle, mode = 'readwrite') {
   if (!handle || typeof handle.queryPermission !== 'function') return 'prompt';
   try {
-    return await handle.queryPermission({ mode: 'readwrite' });
+    return await handle.queryPermission({ mode });
   } catch {
     return 'prompt';
   }
 }
 
-async function writeBackupToHandle(handle) {
-  const writable = await handle.createWritable();
+function extFromMime(mimeType) {
+  switch ((mimeType || '').toLowerCase()) {
+    case 'image/jpeg':
+    case 'image/jpg':
+      return 'jpg';
+    case 'image/png':
+      return 'png';
+    case 'image/gif':
+      return 'gif';
+    default:
+      return 'webp';
+  }
+}
+
+function safeDiskImageName(imageId, mimeType, usedNames) {
+  const base = String(imageId || 'img').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96) || 'img';
+  const ext = extFromMime(mimeType);
+  let candidate = `${base}.${ext}`;
+  let suffix = 1;
+  while (usedNames.has(candidate)) {
+    candidate = `${base}_${suffix}.${ext}`;
+    suffix += 1;
+  }
+  usedNames.add(candidate);
+  return candidate;
+}
+
+async function writeFileAtomically(dirHandle, fileName, data) {
+  const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+  const writable = await fileHandle.createWritable();
   try {
-    const meta = await exportBackupStream(async (chunk) => {
-      await writable.write(chunk);
-    });
+    await writable.write(data);
     await writable.close();
-    const now = Date.now();
-    writeMirrorTs(now);
-    recordBackup();
-    return meta;
   } catch (err) {
     await writable.abort().catch(() => {});
     throw err;
   }
 }
 
+/**
+ * Serializes mirror writes cleanly so a failed write NEVER poisons subsequent
+ * mirror, link, or reconnect calls.
+ */
 function runSerializedMirror(task) {
-  const run = (activeMirrorPromise || Promise.resolve()).then(task);
-  activeMirrorPromise = run.finally(() => {
-    if (activeMirrorPromise === run) {
+  const run = (activeMirrorPromise || Promise.resolve()).catch(() => {}).then(task);
+  const tracked = run.catch(() => {}).finally(() => {
+    if (activeMirrorPromise === tracked) {
       activeMirrorPromise = null;
     }
   });
+  activeMirrorPromise = tracked;
   return run;
 }
 
-/**
- * Returns current local-file auto-backup status without requesting permission.
- * @returns {Promise<{supported: boolean, linked: boolean, name: string, permission: string, lastMirroredAt: number}>}
- */
-export async function getLinkedFileStatus() {
-  const supported = supportsLocalFileBackup();
-  if (!supported) {
-    return { supported: false, linked: false, name: '', permission: 'denied', lastMirroredAt: 0 };
+async function syncToDirectoryHandle(dirHandle, expectedGen) {
+  if (expectedGen !== unlinkGeneration) return null;
+
+  const [notes, imageMetas] = await Promise.all([getAllNotes(), listImageMeta()]);
+  if (expectedGen !== unlinkGeneration) return null;
+
+  const imagesDir = await dirHandle.getDirectoryHandle(IMAGES_SUBDIR, { create: true });
+  const usedNames = new Set();
+  const plannedImages = imageMetas.map((meta) => ({
+    meta,
+    diskFile: safeDiskImageName(meta.id, meta.mimeType, usedNames),
+  }));
+  const expectedFiles = new Set(plannedImages.map((item) => item.diskFile));
+
+  // Scan existing files once to skip unchanged images and delete stale ones
+  const existingSizes = new Map();
+  let removedImages = 0;
+  if (typeof imagesDir.entries === 'function') {
+    for await (const [entryName, entryHandle] of imagesDir.entries()) {
+      if (entryHandle.kind !== 'file' || entryName.startsWith('.')) continue;
+      if (!expectedFiles.has(entryName)) {
+        await imagesDir.removeEntry(entryName).catch(() => {});
+        removedImages += 1;
+        continue;
+      }
+      try {
+        const file = await entryHandle.getFile();
+        existingSizes.set(entryName, file.size);
+      } catch {
+        /* re-write if size cannot be read */
+      }
+    }
   }
-  const handle = await readSavedHandle();
-  if (!handle) {
-    return { supported: true, linked: false, name: '', permission: 'prompt', lastMirroredAt: 0 };
+
+  let writtenImages = 0;
+  const manifestImages = [];
+
+  for (const { meta, diskFile } of plannedImages) {
+    if (expectedGen !== unlinkGeneration) return null;
+
+    const existingSize = existingSizes.get(diskFile);
+    const unchanged =
+      meta.compressedSize > 0 && typeof existingSize === 'number' && existingSize === meta.compressedSize;
+
+    if (!unchanged) {
+      const rec = await getImageRecord(meta.id);
+      if (!rec?.blob) continue;
+      if (expectedGen !== unlinkGeneration) return null;
+      await writeFileAtomically(imagesDir, diskFile, rec.blob);
+      writtenImages += 1;
+    }
+
+    manifestImages.push({
+      id: meta.id,
+      noteId: meta.noteId || '',
+      diskFile,
+      mimeType: meta.mimeType || 'image/webp',
+      originalSize: meta.originalSize || meta.compressedSize || 0,
+      compressedSize: meta.compressedSize || 0,
+      width: meta.width || 0,
+      height: meta.height || 0,
+      fileName: meta.fileName || '',
+      createdAt: meta.createdAt || Date.now(),
+    });
   }
-  const permission = await queryReadWritePermission(handle);
+
+  if (expectedGen !== unlinkGeneration) return null;
+
+  const manifest = {
+    app: 'LiteMemo',
+    format: 'folder-v1',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    notes,
+    images: manifestImages,
+  };
+  await writeFileAtomically(dirHandle, MANIFEST_FILENAME, JSON.stringify(manifest, null, 2));
+
+  if (expectedGen !== unlinkGeneration) return null;
+
+  lastMirrorError = '';
+  writeMirrorTs(Date.now());
+  recordBackup();
+
   return {
-    supported: true,
-    linked: true,
-    name: handle.name || 'memo-lite-auto-backup.json',
-    permission,
-    lastMirroredAt: readMirrorTs(),
+    notesCount: notes.length,
+    imagesCount: manifestImages.length,
+    writtenImages,
+    removedImages,
+  };
+}
+
+async function hasExistingFolderBackup(dirHandle) {
+  try {
+    await dirHandle.getFileHandle(MANIFEST_FILENAME);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
+  const manifestHandle = await dirHandle.getFileHandle(MANIFEST_FILENAME);
+  const manifestFile = await manifestHandle.getFile();
+  const parsed = JSON.parse(await manifestFile.text());
+  const validated = validateFolderNotesManifest(parsed);
+
+  let imagesDir = null;
+  if (validated.images.length > 0) {
+    try {
+      imagesDir = await dirHandle.getDirectoryHandle(IMAGES_SUBDIR);
+    } catch {
+      imagesDir = null;
+    }
+  }
+
+  const imageRecords = [];
+  let skippedImages = validated.skippedImages;
+
+  for (const imgMeta of validated.images) {
+    if (!imagesDir) {
+      skippedImages += 1;
+      continue;
+    }
+    try {
+      const fileHandle = await imagesDir.getFileHandle(imgMeta.diskFile);
+      const file = await fileHandle.getFile();
+      if (!file || file.size <= 0 || file.size > MAX_IMAGE_BYTES) {
+        skippedImages += 1;
+        continue;
+      }
+      const detectedMime =
+        file.type && ALLOWED_IMAGE_MIMES.has(file.type.toLowerCase())
+          ? file.type.toLowerCase()
+          : imgMeta.mimeType;
+      const blob = file.type === detectedMime ? file : file.slice(0, file.size, detectedMime);
+      imageRecords.push({
+        id: imgMeta.id,
+        noteId: imgMeta.noteId,
+        mimeType: detectedMime,
+        originalSize: Math.max(file.size, imgMeta.originalSize),
+        compressedSize: file.size,
+        width: imgMeta.width,
+        height: imgMeta.height,
+        fileName: imgMeta.fileName,
+        createdAt: imgMeta.createdAt,
+        blob,
+      });
+    } catch {
+      skippedImages += 1;
+    }
+  }
+
+  const res = await importFolderBackupData(validated.notes, imageRecords, mode);
+  return {
+    notesCount: res.notesCount,
+    imagesCount: res.imagesCount,
+    skippedNotes: validated.skippedNotes,
+    skippedImages,
   };
 }
 
 /**
- * Prompts the user to pick or create a local JSON file and immediately mirrors current data.
+ * Returns current local-folder auto-backup status without requesting permission.
  */
-export async function linkLocalBackupFile() {
-  if (!supportsLocalFileBackup()) {
-    throw new Error('이 브라우저는 로컬 파일 자동 백업을 지원하지 않습니다.');
+export async function getLinkedFolderStatus() {
+  const supported = supportsLocalFileBackup();
+  if (!supported) {
+    return {
+      supported: false,
+      linked: false,
+      name: '',
+      permission: 'denied',
+      lastMirroredAt: 0,
+      lastError: '',
+    };
   }
-  let handle;
+  const handle = await readSavedHandle();
+  if (!handle) {
+    return {
+      supported: true,
+      linked: false,
+      name: '',
+      permission: 'prompt',
+      lastMirroredAt: 0,
+      lastError: '',
+    };
+  }
+  const permission = await queryDirectoryPermission(handle, 'readwrite');
+  return {
+    supported: true,
+    linked: true,
+    name: handle.name || '메모 라이트 백업',
+    permission,
+    lastMirroredAt: readMirrorTs(),
+    lastError: lastMirrorError,
+  };
+}
+
+/**
+ * Prompts the user to select a folder via `showDirectoryPicker`.
+ * If `notes.json` already exists in that folder, calls `onExistingBackup({ name })`
+ * expecting `'restore-merge' | 'overwrite' | 'cancel'` so existing backups are never
+ * silently overwritten.
+ */
+export async function linkLocalBackupFolder({ onExistingBackup } = {}) {
+  if (!supportsLocalFileBackup()) {
+    throw new Error('이 브라우저는 로컬 폴더 자동 백업을 지원하지 않습니다.');
+  }
+
+  let dirHandle;
   try {
-    handle = await window.showSaveFilePicker({
-      suggestedName: 'memo-lite-auto-backup.json',
-      types: [
-        {
-          description: '메모 라이트 JSON 백업 파일',
-          accept: { 'application/json': ['.json'] },
-        },
-      ],
-    });
+    dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
   } catch (err) {
     if (err?.name === 'AbortError') {
       return { cancelled: true };
@@ -212,67 +425,125 @@ export async function linkLocalBackupFile() {
     throw err;
   }
 
-  await saveHandle(handle);
-  const meta = await runSerializedMirror(() => writeBackupToHandle(handle));
-  return {
-    cancelled: false,
-    name: handle.name || 'memo-lite-auto-backup.json',
-    ...meta,
-  };
+  const hasExisting = await hasExistingFolderBackup(dirHandle);
+  let restoredResult = null;
+  if (hasExisting && typeof onExistingBackup === 'function') {
+    const decision = await onExistingBackup({
+      name: dirHandle.name || '선택한 폴더',
+    });
+    if (decision === 'cancel') {
+      return { cancelled: true };
+    }
+    if (decision === 'restore-merge') {
+      restoredResult = await restoreFromDirectoryHandle(dirHandle, 'merge');
+    }
+  }
+
+  const gen = unlinkGeneration;
+  await saveHandle(dirHandle);
+  try {
+    const syncMeta = await runSerializedMirror(() => syncToDirectoryHandle(dirHandle, gen));
+    return {
+      cancelled: false,
+      name: dirHandle.name || '백업 폴더',
+      restoredResult,
+      ...(syncMeta || {}),
+    };
+  } catch (err) {
+    lastMirrorError = err?.message || '폴더 쓰기 오류';
+    throw err;
+  }
 }
 
 /**
- * Re-requests write permission on a previously linked handle (must be called on user gesture).
+ * Re-requests write permission on a previously linked folder (must be called on user gesture).
  */
-export async function reconnectLinkedFile() {
+export async function reconnectLinkedFolder() {
   if (!supportsLocalFileBackup()) {
     return { granted: false, linked: false };
   }
-  const handle = await readSavedHandle();
-  if (!handle) {
+  const dirHandle = await readSavedHandle();
+  if (!dirHandle) {
     return { granted: false, linked: false };
   }
 
-  let permission = await queryReadWritePermission(handle);
-  if (permission !== 'granted' && typeof handle.requestPermission === 'function') {
-    permission = await handle.requestPermission({ mode: 'readwrite' });
+  let permission = await queryDirectoryPermission(dirHandle, 'readwrite');
+  if (permission !== 'granted' && typeof dirHandle.requestPermission === 'function') {
+    permission = await dirHandle.requestPermission({ mode: 'readwrite' });
   }
   if (permission !== 'granted') {
-    return { granted: false, linked: true, name: handle.name || '' };
+    return { granted: false, linked: true, name: dirHandle.name || '' };
   }
 
-  const meta = await runSerializedMirror(() => writeBackupToHandle(handle));
-  return {
-    granted: true,
-    linked: true,
-    name: handle.name || 'memo-lite-auto-backup.json',
-    ...meta,
-  };
+  const gen = unlinkGeneration;
+  try {
+    const meta = await runSerializedMirror(() => syncToDirectoryHandle(dirHandle, gen));
+    return {
+      granted: true,
+      linked: true,
+      name: dirHandle.name || '백업 폴더',
+      ...(meta || {}),
+    };
+  } catch (err) {
+    lastMirrorError = err?.message || '폴더 동기화 오류';
+    throw err;
+  }
 }
 
 /**
- * Immediately mirrors data if a linked file already has granted write permission.
+ * Immediately syncs to the linked folder if write permission is already granted.
  */
-export async function mirrorLinkedFileNow() {
+export async function mirrorLinkedFolderNow() {
   if (!supportsLocalFileBackup()) return null;
-  const handle = await readSavedHandle();
-  if (!handle) return null;
-  const permission = await queryReadWritePermission(handle);
+  const dirHandle = await readSavedHandle();
+  if (!dirHandle) return null;
+  const permission = await queryDirectoryPermission(dirHandle, 'readwrite');
   if (permission !== 'granted') return null;
-  return runSerializedMirror(() => writeBackupToHandle(handle));
+
+  const gen = unlinkGeneration;
+  try {
+    return await runSerializedMirror(() => syncToDirectoryHandle(dirHandle, gen));
+  } catch (err) {
+    lastMirrorError = err?.message || '폴더 동기화 오류';
+    throw err;
+  }
 }
 
 /**
- * Unlinks the stored backup file handle without deleting the file on disk.
+ * Restores notes and image files from the currently linked backup folder.
  */
-export async function unlinkLocalBackupFile() {
+export async function restoreFromLinkedFolder(mode = 'merge') {
+  if (!supportsLocalFileBackup()) {
+    throw new Error('이 브라우저는 로컬 폴더 복원을 지원하지 않습니다.');
+  }
+  const dirHandle = await readSavedHandle();
+  if (!dirHandle) {
+    throw new Error('연결된 백업 폴더가 없습니다.');
+  }
+  let permission = await queryDirectoryPermission(dirHandle, 'readwrite');
+  if (permission !== 'granted' && typeof dirHandle.requestPermission === 'function') {
+    permission = await dirHandle.requestPermission({ mode: 'readwrite' });
+  }
+  if (permission !== 'granted') {
+    throw new Error('폴더 읽기 권한이 허용되지 않았습니다.');
+  }
+  return restoreFromDirectoryHandle(dirHandle, mode);
+}
+
+/**
+ * Unlinks the stored backup folder handle cleanly without deleting files on disk.
+ */
+export async function unlinkLocalBackupFolder() {
   unlinkGeneration += 1;
   if (mirrorTimer) {
     clearTimeout(mirrorTimer);
     mirrorTimer = null;
   }
-  queuedCallback = null;
+  queuedOnMirrored = null;
+  queuedOnError = null;
+  await (activeMirrorPromise || Promise.resolve()).catch(() => {});
   await deleteSavedHandle();
+  lastMirrorError = '';
   try {
     localStorage.removeItem(LAST_MIRROR_TS_KEY);
   } catch {
@@ -281,11 +552,12 @@ export async function unlinkLocalBackupFile() {
 }
 
 /**
- * Schedules a passive debounced mirror to the linked file (never prompts the user).
+ * Schedules a passive debounced incremental mirror to the linked folder.
  */
-export function scheduleLocalFileMirror({ delayMs = 4000, onMirrored } = {}) {
+export function scheduleLocalFileMirror({ delayMs = 4000, onMirrored, onError } = {}) {
   if (!supportsLocalFileBackup()) return;
-  if (onMirrored) queuedCallback = onMirrored;
+  if (onMirrored) queuedOnMirrored = onMirrored;
+  if (onError) queuedOnError = onError;
   if (mirrorTimer) clearTimeout(mirrorTimer);
 
   const scheduledGen = unlinkGeneration;
@@ -309,11 +581,14 @@ async function triggerScheduledMirror(scheduledGen) {
   }
 
   try {
-    const meta = await mirrorLinkedFileNow();
-    if (scheduledGen === unlinkGeneration && meta && typeof queuedCallback === 'function') {
-      queuedCallback(meta);
+    const meta = await mirrorLinkedFolderNow();
+    if (scheduledGen === unlinkGeneration && meta && typeof queuedOnMirrored === 'function') {
+      queuedOnMirrored(meta);
     }
   } catch (err) {
-    console.warn('Local file auto-mirror skipped:', err);
+    console.warn('Local folder auto-mirror failed:', err);
+    if (scheduledGen === unlinkGeneration && typeof queuedOnError === 'function') {
+      queuedOnError(err);
+    }
   }
 }

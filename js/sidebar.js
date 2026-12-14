@@ -17,11 +17,12 @@ import {
   getLastBackupAt,
 } from './persistence.js';
 import {
-  getLinkedFileStatus,
-  linkLocalBackupFile,
-  mirrorLinkedFileNow,
-  reconnectLinkedFile,
-  unlinkLocalBackupFile,
+  getLinkedFolderStatus,
+  linkLocalBackupFolder,
+  mirrorLinkedFolderNow,
+  reconnectLinkedFolder,
+  restoreFromLinkedFolder,
+  unlinkLocalBackupFolder,
 } from './localFileBackup.js';
 
 function formatRelativeTime(ts) {
@@ -219,48 +220,125 @@ export class SidebarDrawer {
       }
     });
 
-    // Local File Auto-Mirroring Backup buttons (File System Access API)
+    // Local Folder Incremental Auto-Backup buttons (File System Access API)
     this.el.localBackupBtn?.addEventListener('click', async () => {
       try {
-        const status = await getLinkedFileStatus();
+        const status = await getLinkedFolderStatus();
         if (!status.supported) return;
         if (!status.linked) {
-          const res = await linkLocalBackupFile();
+          const res = await linkLocalBackupFolder({
+            onExistingBackup: ({ name }) => this.promptFolderBackupConflict(name),
+          });
           if (res?.cancelled) return;
+          if (res?.restoredResult) {
+            await store.reloadFromDB();
+            this.render();
+          }
           await this.refreshLocalBackupStatus();
           this.refreshPersistStatus();
-          this.callbacks.onToast?.(`로컬 파일 자동 백업 연결됨 · ${res.name}`);
+          if (res?.restoredResult) {
+            this.callbacks.onToast?.(
+              `기존 백업 병합(${res.restoredResult.notesCount}개) 후 폴더 자동 백업 연결됨 · ${res.name}`
+            );
+          } else {
+            this.callbacks.onToast?.(`폴더 자동 백업 연결됨 · ${res.name}`);
+          }
           return;
         }
         if (status.permission === 'granted') {
-          const meta = await mirrorLinkedFileNow();
+          const meta = await mirrorLinkedFolderNow();
           await this.refreshLocalBackupStatus();
           this.refreshPersistStatus();
           if (meta) {
+            const imgDetail =
+              meta.writtenImages > 0
+                ? `새 이미지 ${meta.writtenImages}장 저장`
+                : '변경된 본문만 동기화';
             this.callbacks.onToast?.(
-              `자동 백업 파일 최신화 완료 · 메모 ${meta.notesCount}개, 이미지 ${meta.imagesCount}장`
+              `폴더 동기화 완료 (${imgDetail}) · 메모 ${meta.notesCount}개`
             );
           }
           return;
         }
-        const reconnected = await reconnectLinkedFile();
+        const reconnected = await reconnectLinkedFolder();
         await this.refreshLocalBackupStatus();
         this.refreshPersistStatus();
         if (reconnected.granted) {
-          this.callbacks.onToast?.(`로컬 파일 자동 백업 재연결됨 · ${reconnected.name}`);
+          this.callbacks.onToast?.(`폴더 자동 백업 재연결됨 · ${reconnected.name}`);
         } else {
-          this.callbacks.onToast?.('파일 쓰기 권한이 허용되지 않았습니다.');
+          this.callbacks.onToast?.('폴더 쓰기 권한이 허용되지 않았습니다.');
         }
       } catch (err) {
-        console.error('Local file backup action failed:', err);
-        this.callbacks.onToast?.(err?.message || '로컬 파일 백업 연결 중 오류가 발생했습니다.');
+        console.error('Local folder backup action failed:', err);
+        await this.refreshLocalBackupStatus();
+        this.callbacks.onToast?.(err?.message || '로컬 폴더 백업 연결 중 오류가 발생했습니다.');
+      }
+    });
+
+    this.el.localBackupRestoreBtn?.addEventListener('click', async () => {
+      try {
+        if (
+          !confirm(
+            '연결된 폴더의 백업(notes.json + images)을 현재 메모와 병합해 복원할까요?'
+          )
+        ) {
+          return;
+        }
+        const res = await restoreFromLinkedFolder('merge');
+        await store.reloadFromDB();
+        this.render();
+        this.refreshStorageStats();
+        this.callbacks.onToast?.(
+          `폴더 백업 복원 완료 · 메모 ${res.notesCount}개, 이미지 ${res.imagesCount}장`
+        );
+      } catch (err) {
+        console.error('Local folder restore failed:', err);
+        this.callbacks.onToast?.(err?.message || '폴더 백업 복원 중 오류가 발생했습니다.');
       }
     });
 
     this.el.localBackupUnlinkBtn?.addEventListener('click', async () => {
-      await unlinkLocalBackupFile();
+      await unlinkLocalBackupFolder();
       await this.refreshLocalBackupStatus();
-      this.callbacks.onToast?.('로컬 파일 자동 백업 연결을 해제했습니다.');
+      this.callbacks.onToast?.('로컬 폴더 자동 백업 연결을 해제했습니다.');
+    });
+  }
+
+  promptFolderBackupConflict(folderName) {
+    const modal = this.el.folderConflictModal;
+    const summary = this.el.folderConflictSummary;
+    const mergeBtn = this.el.folderConflictMergeBtn;
+    const overwriteBtn = this.el.folderConflictOverwriteBtn;
+    const cancelBtn = this.el.folderConflictCancelBtn;
+    if (!modal || !mergeBtn || !overwriteBtn || !cancelBtn) {
+      return Promise.resolve('cancel');
+    }
+
+    if (summary) {
+      summary.textContent = `선택한 '${folderName}' 폴더에 기존 백업(notes.json)이 있습니다. 어떻게 진행할까요?`;
+    }
+    modal.hidden = false;
+
+    return new Promise((resolve) => {
+      const cleanup = (choice) => {
+        modal.hidden = true;
+        mergeBtn.removeEventListener('click', onMerge);
+        overwriteBtn.removeEventListener('click', onOverwrite);
+        cancelBtn.removeEventListener('click', onCancel);
+        modal.removeEventListener('click', onBackdrop);
+        resolve(choice);
+      };
+      const onMerge = () => cleanup('restore-merge');
+      const onOverwrite = () => cleanup('overwrite');
+      const onCancel = () => cleanup('cancel');
+      const onBackdrop = (e) => {
+        if (e.target === modal) cleanup('cancel');
+      };
+
+      mergeBtn.addEventListener('click', onMerge);
+      overwriteBtn.addEventListener('click', onOverwrite);
+      cancelBtn.addEventListener('click', onCancel);
+      modal.addEventListener('click', onBackdrop);
     });
   }
 
@@ -294,10 +372,11 @@ export class SidebarDrawer {
   async refreshLocalBackupStatus() {
     const row = this.el.localBackupRow;
     const btn = this.el.localBackupBtn;
+    const restoreBtn = this.el.localBackupRestoreBtn;
     const unlinkBtn = this.el.localBackupUnlinkBtn;
     if (!row || !btn || !unlinkBtn) return;
 
-    const status = await getLinkedFileStatus();
+    const status = await getLinkedFolderStatus();
     if (!status.supported) {
       row.hidden = true;
       return;
@@ -306,15 +385,23 @@ export class SidebarDrawer {
     row.hidden = false;
     if (!status.linked) {
       btn.dataset.state = 'unlinked';
-      btn.textContent = '로컬 파일 자동 백업 연결';
+      btn.textContent = '로컬 폴더 자동 백업 연결';
+      if (restoreBtn) restoreBtn.hidden = true;
       unlinkBtn.hidden = true;
+    } else if (status.lastError) {
+      btn.dataset.state = 'error';
+      btn.textContent = `백업 오류 (재시도) · ${status.name}`;
+      if (restoreBtn) restoreBtn.hidden = status.permission !== 'granted';
+      unlinkBtn.hidden = false;
     } else if (status.permission === 'granted') {
       btn.dataset.state = 'active';
-      btn.textContent = `자동 백업 중 · ${status.name}`;
+      btn.textContent = `폴더 자동 백업 중 · ${status.name}`;
+      if (restoreBtn) restoreBtn.hidden = false;
       unlinkBtn.hidden = false;
     } else {
       btn.dataset.state = 'reconnect';
       btn.textContent = `클릭해 재연결 · ${status.name}`;
+      if (restoreBtn) restoreBtn.hidden = true;
       unlinkBtn.hidden = false;
     }
   }

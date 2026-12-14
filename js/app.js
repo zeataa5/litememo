@@ -222,7 +222,13 @@ async function bootstrap() {
       installPwaBtn: document.getElementById('installPwaBtn'),
       localBackupRow: document.getElementById('localBackupRow'),
       localBackupBtn: document.getElementById('localBackupBtn'),
+      localBackupRestoreBtn: document.getElementById('localBackupRestoreBtn'),
       localBackupUnlinkBtn: document.getElementById('localBackupUnlinkBtn'),
+      folderConflictModal: document.getElementById('folderConflictModal'),
+      folderConflictSummary: document.getElementById('folderConflictSummary'),
+      folderConflictMergeBtn: document.getElementById('folderConflictMergeBtn'),
+      folderConflictOverwriteBtn: document.getElementById('folderConflictOverwriteBtn'),
+      folderConflictCancelBtn: document.getElementById('folderConflictCancelBtn'),
       backupBtn: document.getElementById('backupJsonBtn'),
       restoreBtn: document.getElementById('restoreJsonBtn'),
       restoreInput: document.getElementById('restoreJsonInput'),
@@ -446,17 +452,22 @@ async function bootstrap() {
       toolbar.updateActiveState(editor.getFocusedBlock());
       if (store.saveStatus === 'saved') {
         sidebar.refreshStorageStatsIfVisible();
-        if (!isCapacitorNative()) {
-          retryPersistentStorageOnInteraction().then((granted) => {
-            if (granted) sidebar.refreshPersistStatus();
-          });
-          scheduleLocalFileMirror({
-            onMirrored: () => {
-              sidebar.refreshPersistStatus();
-              sidebar.refreshLocalBackupStatus();
-            },
-          });
-        }
+      }
+    } else if (event === 'data-persisted') {
+      sidebar.refreshStorageStatsIfVisible();
+      if (!isCapacitorNative()) {
+        retryPersistentStorageOnInteraction().then((granted) => {
+          if (granted) sidebar.refreshPersistStatus();
+        });
+        scheduleLocalFileMirror({
+          onMirrored: () => {
+            sidebar.refreshPersistStatus();
+            sidebar.refreshLocalBackupStatus();
+          },
+          onError: () => {
+            sidebar.refreshLocalBackupStatus();
+          },
+        });
       }
     } else if (event === 'quota-exceeded') {
       showToast(
@@ -503,6 +514,11 @@ async function bootstrap() {
       const restoreModal = document.getElementById('restoreModal');
       if (restoreModal && !restoreModal.hidden) {
         sidebar.closeRestoreModal();
+        return true;
+      }
+      const folderConflictModal = document.getElementById('folderConflictModal');
+      if (folderConflictModal && !folderConflictModal.hidden) {
+        document.getElementById('folderConflictCancelBtn')?.click();
         return true;
       }
       const templateModal = document.getElementById('templateModal');

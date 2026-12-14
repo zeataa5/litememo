@@ -461,6 +461,19 @@ class LiteMemoStore {
     return this.notes.find((n) => n.id === this.activeNoteId) || null;
   }
 
+  getAllInMemoryImageIds() {
+    const ids = [];
+    for (const note of this.notes) {
+      if (!Array.isArray(note.blocks)) continue;
+      for (const block of note.blocks) {
+        if (block.type === 'image' && block.imageId) {
+          ids.push(block.imageId);
+        }
+      }
+    }
+    return ids;
+  }
+
   _readSortPref() {
     try {
       const v = localStorage.getItem(SORT_KEY);
@@ -649,16 +662,18 @@ class LiteMemoStore {
       this.lastSavedAt = Date.now();
       this.lastSaveReason = reason;
       this.emit('save-status');
+      this.emit('data-persisted', reason);
     } catch (err) {
       if (isQuotaExceededError(err)) {
         try {
-          await cleanupOrphanImages();
+          await cleanupOrphanImages({ extraReferencedIds: this.getAllInMemoryImageIds() });
           await saveNote(note);
           this.dirty = false;
           this.saveStatus = 'saved';
           this.lastSavedAt = Date.now();
           this.lastSaveReason = reason;
           this.emit('save-status');
+          this.emit('data-persisted', reason);
           return;
         } catch (retryErr) {
           console.error('Failed to save note after quota cleanup:', retryErr);
@@ -710,6 +725,7 @@ class LiteMemoStore {
     this.emit('active-note-changed');
     this.emit('list-update');
     this.emit('save-status');
+    this.emit('data-persisted', '새 메모 생성');
     return note;
   }
 
@@ -744,6 +760,7 @@ class LiteMemoStore {
     await saveNote(copy);
     this.emit('active-note-changed');
     this.emit('list-update');
+    this.emit('data-persisted', '메모 복제');
     return copy;
   }
 
@@ -756,6 +773,7 @@ class LiteMemoStore {
     await saveNote(note);
     this.emit('list-update');
     this.emit('meta-update');
+    this.emit('data-persisted', '메모 고정 변경');
   }
 
   async moveToTrash(noteId = this.activeNoteId) {
@@ -780,6 +798,7 @@ class LiteMemoStore {
     }
     this.emit('active-note-changed');
     this.emit('list-update');
+    this.emit('data-persisted', '휴지통 이동');
   }
 
   async restoreFromTrash(noteId) {
@@ -791,12 +810,13 @@ class LiteMemoStore {
     await saveNote(note);
     this.emit('list-update');
     this.emit('meta-update');
+    this.emit('data-persisted', '휴지통 복구');
   }
 
   async deletePermanently(noteId) {
     await deleteNotePermanent(noteId);
     this.notes = this.notes.filter((n) => n.id !== noteId);
-    await cleanupOrphanImages();
+    await cleanupOrphanImages({ extraReferencedIds: this.getAllInMemoryImageIds() });
 
     if (this.activeNoteId === noteId) {
       const next = this.notes.find((n) => !n.trashed) || this.notes[0];
@@ -812,6 +832,7 @@ class LiteMemoStore {
     }
     this.emit('active-note-changed');
     this.emit('list-update');
+    this.emit('data-persisted', '영구 삭제');
   }
 
   async emptyTrash() {
@@ -823,7 +844,7 @@ class LiteMemoStore {
       await deleteNotePermanent(note.id);
     }
     this.notes = this.notes.filter((n) => !trashedIds.has(n.id));
-    await cleanupOrphanImages();
+    await cleanupOrphanImages({ extraReferencedIds: this.getAllInMemoryImageIds() });
 
     if (trashedIds.has(this.activeNoteId) || !this.notes.some((n) => n.id === this.activeNoteId)) {
       const next = this.notes.find((n) => !n.trashed);
@@ -841,6 +862,7 @@ class LiteMemoStore {
     this.filterTag = null;
     this.emit('active-note-changed');
     this.emit('list-update');
+    this.emit('data-persisted', '휴지통 비우기');
     return trashedNotes.length;
   }
 
@@ -864,6 +886,7 @@ class LiteMemoStore {
     this.emit('active-note-changed');
     this.emit('list-update');
     this.emit('save-status');
+    this.emit('data-persisted', '백업 복원');
   }
 
   setFilterTag(tag) {

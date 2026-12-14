@@ -1252,8 +1252,14 @@ export class BlockEditor {
     this.renderFooterStats();
 
     if (removed?.type === 'image') {
-      // Delay orphan cleanup slightly or flush & clean
-      setTimeout(() => cleanupOrphanImages().catch(() => {}), 3000);
+      // Delay orphan cleanup slightly and protect any in-memory image references
+      setTimeout(
+        () =>
+          cleanupOrphanImages({ extraReferencedIds: store.getAllInMemoryImageIds() }).catch(
+            () => {}
+          ),
+        3000
+      );
       this.callbacks.onToast?.('이미지를 삭제했습니다.');
     }
   }
@@ -1285,6 +1291,7 @@ export class BlockEditor {
     let totalComp = 0;
     let addedCount = 0;
     let lastAddedId = null;
+    const sessionImageIds = [];
 
     for (const file of files) {
       try {
@@ -1308,12 +1315,19 @@ export class BlockEditor {
           await saveImageRecord(imageRecord);
         } catch (saveErr) {
           if (isQuotaExceededError(saveErr)) {
-            await cleanupOrphanImages().catch(() => {});
+            await cleanupOrphanImages({
+              extraReferencedIds: [
+                ...store.getAllInMemoryImageIds(),
+                ...sessionImageIds,
+                imageRecord.id,
+              ],
+            }).catch(() => {});
             await saveImageRecord(imageRecord);
           } else {
             throw saveErr;
           }
         }
+        sessionImageIds.push(imageRecord.id);
 
         const imgBlock = createBlock('image', {
           imageId,

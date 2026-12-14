@@ -10,7 +10,7 @@ const SUPPORTED_BACKUP_VERSION = 1;
 const MAX_NOTES = 10000;
 const MAX_BLOCKS_PER_NOTE = 5000;
 const MAX_IMAGES = 5000;
-const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB decoded limit per image
+export const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB decoded limit per image
 
 export const ALLOWED_BLOCK_TYPES = new Set([
   'paragraph',
@@ -36,7 +36,7 @@ export const ALLOWED_COVERS = new Set([
   'slate-ink',
 ]);
 
-const ALLOWED_IMAGE_MIMES = new Set([
+export const ALLOWED_IMAGE_MIMES = new Set([
   'image/webp',
   'image/jpeg',
   'image/png',
@@ -254,11 +254,7 @@ function sanitizeBackupImage(raw) {
   };
 }
 
-/**
- * Validates and sanitizes an entire parsed JSON backup payload.
- * Throws a descriptive Korean error if the top-level structure is invalid.
- */
-export function validateBackupPayload(payload) {
+function validateNotesEnvelope(payload) {
   if (!isPlainObject(payload)) {
     throw new Error('올바른 메모 라이트 백업 JSON 파일이 아닙니다.');
   }
@@ -293,6 +289,16 @@ export function validateBackupPayload(payload) {
     throw new Error('복원할 수 있는 유효한 메모가 없습니다.');
   }
 
+  return { notes, skippedNotes };
+}
+
+/**
+ * Validates and sanitizes an entire parsed JSON backup payload.
+ * Throws a descriptive Korean error if the top-level structure is invalid.
+ */
+export function validateBackupPayload(payload) {
+  const { notes, skippedNotes } = validateNotesEnvelope(payload);
+
   const images = [];
   let skippedImages = 0;
   if (Array.isArray(payload.images)) {
@@ -304,6 +310,55 @@ export function validateBackupPayload(payload) {
       } catch {
         skippedImages++;
       }
+    }
+  }
+
+  return {
+    notes,
+    images,
+    skippedNotes,
+    skippedImages,
+  };
+}
+
+/**
+ * Validates a folder backup `notes.json` manifest (notes + image file descriptors).
+ */
+export function validateFolderNotesManifest(payload) {
+  const { notes, skippedNotes } = validateNotesEnvelope(payload);
+
+  const images = [];
+  let skippedImages = 0;
+  if (Array.isArray(payload.images)) {
+    for (const rawImg of payload.images) {
+      if (!isPlainObject(rawImg) || typeof rawImg.id !== 'string' || !rawImg.id.trim()) {
+        skippedImages++;
+        continue;
+      }
+      const diskFile = typeof rawImg.diskFile === 'string' ? rawImg.diskFile.trim() : '';
+      if (!diskFile || !/^[a-zA-Z0-9._-]{1,140}$/.test(diskFile) || diskFile.includes('..')) {
+        skippedImages++;
+        continue;
+      }
+      const rawMime = typeof rawImg.mimeType === 'string' ? rawImg.mimeType.toLowerCase() : 'image/webp';
+      const mimeType = ALLOWED_IMAGE_MIMES.has(rawMime) ? rawMime : 'image/webp';
+      const now = Date.now();
+      const createdAt =
+        typeof rawImg.createdAt === 'number' && Number.isFinite(rawImg.createdAt) && rawImg.createdAt > 0
+          ? rawImg.createdAt
+          : now;
+      images.push({
+        id: rawImg.id.trim().slice(0, 128),
+        noteId: typeof rawImg.noteId === 'string' ? rawImg.noteId.trim().slice(0, 128) : '',
+        diskFile,
+        mimeType,
+        originalSize: clampNonNegInt(rawImg.originalSize),
+        compressedSize: clampNonNegInt(rawImg.compressedSize),
+        width: clampNonNegInt(rawImg.width, 20000),
+        height: clampNonNegInt(rawImg.height, 20000),
+        fileName: typeof rawImg.fileName === 'string' ? rawImg.fileName.slice(0, 255) : '',
+        createdAt,
+      });
     }
   }
 

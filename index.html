@@ -74,7 +74,8 @@
         <div id="persistStatusText" class="storage-persist" data-state="unknown">보관 상태 확인 중…</div>
         <button id="installPwaBtn" type="button" class="sidebar-protect-btn" hidden>앱 설치로 데이터 영구 보호</button>
         <div id="localBackupRow" class="local-backup-row" hidden>
-          <button id="localBackupBtn" type="button" class="sidebar-protect-btn">로컬 파일 자동 백업 연결</button>
+          <button id="localBackupBtn" type="button" class="sidebar-protect-btn">로컬 폴더 자동 백업 연결</button>
+          <button id="localBackupRestoreBtn" type="button" class="local-unlink-btn" hidden aria-label="연결된 폴더에서 복원">복원</button>
           <button id="localBackupUnlinkBtn" type="button" class="local-unlink-btn" hidden aria-label="자동 백업 연결 해제">해제</button>
         </div>
         <div class="backup-actions">
@@ -344,6 +345,19 @@
         <button id="restoreMergeBtn" type="button" class="modal-btn primary">기존 메모와 병합</button>
         <button id="restoreReplaceBtn" type="button" class="modal-btn danger">전체 덮어쓰기</button>
         <button id="restoreCancelBtn" type="button" class="modal-btn ghost">취소</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Existing Folder Backup Conflict Choice Modal -->
+  <div id="folderConflictModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="folderConflictTitle">
+      <h2 id="folderConflictTitle" class="modal-title">기존 백업 폴더 감지</h2>
+      <p id="folderConflictSummary" class="modal-desc"></p>
+      <div class="modal-actions">
+        <button id="folderConflictMergeBtn" type="button" class="modal-btn primary">기존 백업과 병합 후 자동 백업</button>
+        <button id="folderConflictOverwriteBtn" type="button" class="modal-btn danger">현재 메모로 폴더 덮어쓰기</button>
+        <button id="folderConflictCancelBtn" type="button" class="modal-btn ghost">연결 취소</button>
       </div>
     </div>
   </div>

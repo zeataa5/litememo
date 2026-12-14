@@ -80,14 +80,18 @@ export function getAllImages() {
 
 /**
  * Removes image records that are no longer referenced by any existing note.
+ * @param {{ extraReferencedIds?: Iterable<string> }} [options]
  */
-export async function cleanupOrphanImages() {
+export async function cleanupOrphanImages({ extraReferencedIds = [] } = {}) {
   const [notes, imageMetas] = await Promise.all([
     activeAdapter.getAllNotes(),
     activeAdapter.listImageMeta(),
   ]);
 
   const referencedIds = new Set();
+  for (const id of extraReferencedIds) {
+    if (id) referencedIds.add(id);
+  }
   for (const note of notes) {
     if (!Array.isArray(note.blocks)) continue;
     for (const block of note.blocks) {
@@ -239,5 +243,19 @@ export async function importBackupJSON(payload, mode = 'merge') {
     imagesCount: images.length,
     skippedNotes,
     skippedImages,
+  };
+}
+
+/**
+ * Persists pre-validated notes and image blobs restored from a local folder backup.
+ */
+export async function importFolderBackupData(notes, images, mode = 'merge') {
+  if (mode !== 'merge' && mode !== 'replace') {
+    throw new Error('지원하지 않는 복원 모드입니다.');
+  }
+  await activeAdapter.importData(notes, images, mode);
+  return {
+    notesCount: notes.length,
+    imagesCount: images.length,
   };
 }
