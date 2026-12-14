@@ -15,6 +15,7 @@ import {
   cleanupOrphanImages,
   getStorageStats,
 } from './db.js';
+import { isQuotaExceededError } from './persistence.js';
 
 export const AUTOSAVE_DEBOUNCE_MS = 700;
 export const SAFETY_INTERVAL_MS = 30000;
@@ -649,6 +650,26 @@ class LiteMemoStore {
       this.lastSaveReason = reason;
       this.emit('save-status');
     } catch (err) {
+      if (isQuotaExceededError(err)) {
+        try {
+          await cleanupOrphanImages();
+          await saveNote(note);
+          this.dirty = false;
+          this.saveStatus = 'saved';
+          this.lastSavedAt = Date.now();
+          this.lastSaveReason = reason;
+          this.emit('save-status');
+          return;
+        } catch (retryErr) {
+          console.error('Failed to save note after quota cleanup:', retryErr);
+          this.saveStatus = 'error';
+          this.emit('save-status');
+          if (isQuotaExceededError(retryErr)) {
+            this.emit('quota-exceeded');
+          }
+          return;
+        }
+      }
       console.error('Failed to save note:', err);
       this.saveStatus = 'error';
       this.emit('save-status');

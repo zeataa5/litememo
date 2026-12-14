@@ -533,6 +533,71 @@ button {
   background: var(--amber);
 }
 
+.storage-persist[data-quota='near'] {
+  color: var(--amber);
+}
+
+.sidebar-protect-btn {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  font-size: 11.8px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.sidebar-protect-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.sidebar-protect-btn[data-state='active'] {
+  color: var(--success-text);
+  border-color: var(--success-border);
+  background: var(--success-bg);
+}
+
+.sidebar-protect-btn[data-state='reconnect'] {
+  color: var(--amber);
+}
+
+.local-backup-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.local-backup-row .sidebar-protect-btn {
+  flex: 1;
+  min-width: 0;
+}
+
+.local-unlink-btn {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-page);
+  color: var(--text-muted);
+  font-size: 11.4px;
+  flex-shrink: 0;
+  transition: background 0.14s, color 0.14s;
+}
+
+.local-unlink-btn:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .backup-actions {
   display: grid;
   grid-template-columns: 1fr 1fr;

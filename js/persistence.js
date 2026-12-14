@@ -17,6 +17,36 @@ const LAST_REMINDER_KEY = 'litememo_last_backup_reminder_at';
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const BACKUP_STALE_DAYS = 7;
 
+let lastKnownPersisted = null;
+let retriedAfterInteraction = false;
+
+export function isStandalonePwa() {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (typeof window.matchMedia === 'function') {
+      if (
+        window.matchMedia('(display-mode: standalone)').matches ||
+        window.matchMedia('(display-mode: fullscreen)').matches
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return Boolean(typeof navigator !== 'undefined' && navigator.standalone === true);
+}
+
+export function isQuotaExceededError(err) {
+  if (!err) return false;
+  return (
+    err.name === 'QuotaExceededError' ||
+    err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    err.code === 22 ||
+    err.code === 1014
+  );
+}
+
 function hasStorageManager() {
   return typeof navigator !== 'undefined' && Boolean(navigator.storage);
 }
@@ -45,32 +75,76 @@ function writeTs(key, value = Date.now()) {
  */
 export async function ensurePersistentStorage() {
   if (!readTs(FIRST_SEEN_KEY)) writeTs(FIRST_SEEN_KEY);
-  if (isCapacitorNative()) return true;
+  if (isCapacitorNative()) {
+    lastKnownPersisted = true;
+    return true;
+  }
   if (!hasStorageManager() || typeof navigator.storage.persisted !== 'function') {
+    lastKnownPersisted = null;
     return null;
   }
   try {
-    if (await navigator.storage.persisted()) return true;
-    if (typeof navigator.storage.persist !== 'function') return false;
-    return Boolean(await navigator.storage.persist());
+    if (await navigator.storage.persisted()) {
+      lastKnownPersisted = true;
+      return true;
+    }
+    if (typeof navigator.storage.persist !== 'function') {
+      lastKnownPersisted = false;
+      return false;
+    }
+    const granted = Boolean(await navigator.storage.persist());
+    lastKnownPersisted = granted;
+    return granted;
   } catch {
+    lastKnownPersisted = null;
     return null;
   }
 }
 
 /**
+ * Retries `navigator.storage.persist()` at most once per session after real user
+ * activity (saving a note or attaching an image), because browsers often deny
+ * `persist()` on initial cold load but grant it once engagement is detected.
+ * @returns {Promise<boolean>} true if persistence newly transitioned to granted.
+ */
+export async function retryPersistentStorageOnInteraction() {
+  if (isCapacitorNative() || lastKnownPersisted === true || retriedAfterInteraction) {
+    return false;
+  }
+  retriedAfterInteraction = true;
+  const result = await ensurePersistentStorage();
+  return result === true;
+}
+
+/**
  * Current persistence status plus browser-wide usage / quota (if available).
- * @returns {Promise<{persisted: boolean|null, native: boolean, usage: number|null, quota: number|null}>}
+ * @returns {Promise<{persisted: boolean|null, native: boolean, standalone: boolean, nearQuota: boolean, usage: number|null, quota: number|null}>}
  */
 export async function getPersistenceInfo() {
   if (isCapacitorNative()) {
-    return { persisted: true, native: true, usage: null, quota: null };
+    lastKnownPersisted = true;
+    return {
+      persisted: true,
+      native: true,
+      standalone: true,
+      nearQuota: false,
+      usage: null,
+      quota: null,
+    };
   }
-  const info = { persisted: null, native: false, usage: null, quota: null };
+  const info = {
+    persisted: null,
+    native: false,
+    standalone: isStandalonePwa(),
+    nearQuota: false,
+    usage: null,
+    quota: null,
+  };
   if (!hasStorageManager()) return info;
   try {
     if (typeof navigator.storage.persisted === 'function') {
       info.persisted = Boolean(await navigator.storage.persisted());
+      lastKnownPersisted = info.persisted;
     }
   } catch {
     /* ignore */
@@ -80,6 +154,9 @@ export async function getPersistenceInfo() {
       const est = await navigator.storage.estimate();
       if (typeof est.usage === 'number') info.usage = est.usage;
       if (typeof est.quota === 'number') info.quota = est.quota;
+      if (info.usage != null && info.quota && info.quota > 0) {
+        info.nearQuota = info.usage / info.quota >= 0.8;
+      }
     }
   } catch {
     /* ignore */

@@ -9,7 +9,20 @@ import { exportBackupStream, importBackupJSON } from './db.js';
 import { validateBackupPayload } from './backupValidator.js';
 import { isCapacitorNative } from './storage/index.js';
 import { formatBytes } from './imageCompressor.js';
-import { getPersistenceInfo, recordBackup, getLastBackupAt } from './persistence.js';
+import {
+  ensurePersistentStorage,
+  getPersistenceInfo,
+  isStandalonePwa,
+  recordBackup,
+  getLastBackupAt,
+} from './persistence.js';
+import {
+  getLinkedFileStatus,
+  linkLocalBackupFile,
+  mirrorLinkedFileNow,
+  reconnectLinkedFile,
+  unlinkLocalBackupFile,
+} from './localFileBackup.js';
 
 function formatRelativeTime(ts) {
   if (!ts) return '';
@@ -31,7 +44,9 @@ export class SidebarDrawer {
     this.isOpen = false;
     this._statsDirty = true;
     this.pendingRestorePayload = null;
+    this.deferredInstallPrompt = null;
     this.bindEvents();
+    this.bindInstallPromptEvents();
   }
 
   bindEvents() {
@@ -189,6 +204,119 @@ export class SidebarDrawer {
     this.el.restoreModal.addEventListener('click', (e) => {
       if (e.target === this.el.restoreModal) this.closeRestoreModal();
     });
+
+    // PWA Install prompt button
+    this.el.installPwaBtn?.addEventListener('click', async () => {
+      const promptEvent = this.deferredInstallPrompt;
+      if (!promptEvent) return;
+      this.deferredInstallPrompt = null;
+      this.refreshInstallPromptBtn();
+      try {
+        await promptEvent.prompt();
+        await promptEvent.userChoice;
+      } catch {
+        /* user dismissed */
+      }
+    });
+
+    // Local File Auto-Mirroring Backup buttons (File System Access API)
+    this.el.localBackupBtn?.addEventListener('click', async () => {
+      try {
+        const status = await getLinkedFileStatus();
+        if (!status.supported) return;
+        if (!status.linked) {
+          const res = await linkLocalBackupFile();
+          if (res?.cancelled) return;
+          await this.refreshLocalBackupStatus();
+          this.refreshPersistStatus();
+          this.callbacks.onToast?.(`로컬 파일 자동 백업 연결됨 · ${res.name}`);
+          return;
+        }
+        if (status.permission === 'granted') {
+          const meta = await mirrorLinkedFileNow();
+          await this.refreshLocalBackupStatus();
+          this.refreshPersistStatus();
+          if (meta) {
+            this.callbacks.onToast?.(
+              `자동 백업 파일 최신화 완료 · 메모 ${meta.notesCount}개, 이미지 ${meta.imagesCount}장`
+            );
+          }
+          return;
+        }
+        const reconnected = await reconnectLinkedFile();
+        await this.refreshLocalBackupStatus();
+        this.refreshPersistStatus();
+        if (reconnected.granted) {
+          this.callbacks.onToast?.(`로컬 파일 자동 백업 재연결됨 · ${reconnected.name}`);
+        } else {
+          this.callbacks.onToast?.('파일 쓰기 권한이 허용되지 않았습니다.');
+        }
+      } catch (err) {
+        console.error('Local file backup action failed:', err);
+        this.callbacks.onToast?.(err?.message || '로컬 파일 백업 연결 중 오류가 발생했습니다.');
+      }
+    });
+
+    this.el.localBackupUnlinkBtn?.addEventListener('click', async () => {
+      await unlinkLocalBackupFile();
+      await this.refreshLocalBackupStatus();
+      this.callbacks.onToast?.('로컬 파일 자동 백업 연결을 해제했습니다.');
+    });
+  }
+
+  bindInstallPromptEvents() {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      this.deferredInstallPrompt = e;
+      this.refreshInstallPromptBtn();
+    });
+    window.addEventListener('appinstalled', async () => {
+      this.deferredInstallPrompt = null;
+      this.refreshInstallPromptBtn();
+      const granted = await ensurePersistentStorage();
+      this.refreshPersistStatus();
+      this.callbacks.onToast?.(
+        granted
+          ? '앱으로 설치되어 데이터가 영구 보호됩니다.'
+          : '앱 설치가 완료되었습니다.'
+      );
+    });
+  }
+
+  refreshInstallPromptBtn() {
+    const btn = this.el.installPwaBtn;
+    if (!btn) return;
+    btn.hidden =
+      isCapacitorNative() || isStandalonePwa() || !this.deferredInstallPrompt;
+  }
+
+  async refreshLocalBackupStatus() {
+    const row = this.el.localBackupRow;
+    const btn = this.el.localBackupBtn;
+    const unlinkBtn = this.el.localBackupUnlinkBtn;
+    if (!row || !btn || !unlinkBtn) return;
+
+    const status = await getLinkedFileStatus();
+    if (!status.supported) {
+      row.hidden = true;
+      return;
+    }
+
+    row.hidden = false;
+    if (!status.linked) {
+      btn.dataset.state = 'unlinked';
+      btn.textContent = '로컬 파일 자동 백업 연결';
+      unlinkBtn.hidden = true;
+    } else if (status.permission === 'granted') {
+      btn.dataset.state = 'active';
+      btn.textContent = `자동 백업 중 · ${status.name}`;
+      unlinkBtn.hidden = false;
+    } else {
+      btn.dataset.state = 'reconnect';
+      btn.textContent = `클릭해 재연결 · ${status.name}`;
+      unlinkBtn.hidden = false;
+    }
   }
 
   closeRestoreModal() {
@@ -434,6 +562,8 @@ export class SidebarDrawer {
       this.el.storageStats.textContent = 'IndexedDB 로컬 저장소 활성';
     }
     this.refreshPersistStatus();
+    this.refreshInstallPromptBtn();
+    this.refreshLocalBackupStatus();
   }
 
   async refreshPersistStatus() {
@@ -446,7 +576,7 @@ export class SidebarDrawer {
       label = '기기 영구 보관 · 클라우드 자동 백업 꺼짐';
     } else if (info.persisted === true) {
       el.dataset.state = 'persisted';
-      label = '영구 보관됨';
+      label = info.standalone ? '앱 모드 영구 보관됨' : '영구 보관됨';
     } else if (info.persisted === false) {
       el.dataset.state = 'evictable';
       label = '브라우저가 지울 수 있음 — 백업 권장';
@@ -454,11 +584,19 @@ export class SidebarDrawer {
       el.dataset.state = 'unknown';
       label = '보관 상태 확인 불가 — 백업 권장';
     }
+    if (info.nearQuota) {
+      el.dataset.quota = 'near';
+    } else {
+      delete el.dataset.quota;
+    }
     const parts = [label];
     if (info.usage != null && info.quota) {
       const fmt = (b) =>
         b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : formatBytes(b);
       parts.push(`사용 ${fmt(info.usage)} / 한도 ${fmt(info.quota)}`);
+    }
+    if (info.nearQuota) {
+      parts.push('저장 공간 80% 이상');
     }
     const lastBackup = getLastBackupAt();
     parts.push(lastBackup ? `마지막 백업 ${formatRelativeTime(lastBackup)}` : '백업 기록 없음');

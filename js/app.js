@@ -9,7 +9,12 @@ import { bindNativeBackButton, copyTextToClipboard, shareOrCopyText } from './na
 import { BlockEditor } from './editor.js';
 import { KeyboardToolbar } from './toolbar.js';
 import { SidebarDrawer } from './sidebar.js';
-import { ensurePersistentStorage, getBackupReminder } from './persistence.js';
+import {
+  ensurePersistentStorage,
+  getBackupReminder,
+  retryPersistentStorageOnInteraction,
+} from './persistence.js';
+import { scheduleLocalFileMirror } from './localFileBackup.js';
 
 const THEME_KEY = 'litememo_theme';
 const FONT_SIZE_KEY = 'litememo_font_size';
@@ -214,6 +219,10 @@ async function bootstrap() {
       noteList: document.getElementById('noteList'),
       storageStats: document.getElementById('storageStatsText'),
       persistStatus: document.getElementById('persistStatusText'),
+      installPwaBtn: document.getElementById('installPwaBtn'),
+      localBackupRow: document.getElementById('localBackupRow'),
+      localBackupBtn: document.getElementById('localBackupBtn'),
+      localBackupUnlinkBtn: document.getElementById('localBackupUnlinkBtn'),
       backupBtn: document.getElementById('backupJsonBtn'),
       restoreBtn: document.getElementById('restoreJsonBtn'),
       restoreInput: document.getElementById('restoreJsonInput'),
@@ -437,7 +446,23 @@ async function bootstrap() {
       toolbar.updateActiveState(editor.getFocusedBlock());
       if (store.saveStatus === 'saved') {
         sidebar.refreshStorageStatsIfVisible();
+        if (!isCapacitorNative()) {
+          retryPersistentStorageOnInteraction().then((granted) => {
+            if (granted) sidebar.refreshPersistStatus();
+          });
+          scheduleLocalFileMirror({
+            onMirrored: () => {
+              sidebar.refreshPersistStatus();
+              sidebar.refreshLocalBackupStatus();
+            },
+          });
+        }
       }
+    } else if (event === 'quota-exceeded') {
+      showToast(
+        '저장 공간이 부족해 저장에 실패했습니다. 휴지통을 비우거나 JSON 백업 후 정리해 주세요.',
+        { multiline: true, duration: 6000 }
+      );
     }
   });
 

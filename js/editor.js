@@ -13,6 +13,7 @@ import { getImageRecord, getImageUrl, saveImageRecord, cleanupOrphanImages } fro
 import { ALLOWED_BLOCK_TYPES } from './backupValidator.js';
 import { compressImageToWebP, formatBytes } from './imageCompressor.js';
 import { shareOrDownloadBlob } from './nativeBridge.js';
+import { isQuotaExceededError } from './persistence.js';
 import { uid } from './store.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1290,7 +1291,7 @@ export class BlockEditor {
         const result = await compressImageToWebP(file, { maxWidth: 1080, quality: 0.82 });
         const imageId = uid('img');
 
-        await saveImageRecord({
+        const imageRecord = {
           id: imageId,
           noteId: note.id,
           mimeType: result.mimeType,
@@ -1301,7 +1302,18 @@ export class BlockEditor {
           fileName: file.name || '',
           createdAt: Date.now(),
           blob: result.blob,
-        });
+        };
+
+        try {
+          await saveImageRecord(imageRecord);
+        } catch (saveErr) {
+          if (isQuotaExceededError(saveErr)) {
+            await cleanupOrphanImages().catch(() => {});
+            await saveImageRecord(imageRecord);
+          } else {
+            throw saveErr;
+          }
+        }
 
         const imgBlock = createBlock('image', {
           imageId,
@@ -1324,7 +1336,13 @@ export class BlockEditor {
         addedCount++;
       } catch (err) {
         console.error('Image insert failed:', err);
-        this.callbacks.onToast?.('일부 이미지 압축에 실패했습니다.');
+        if (isQuotaExceededError(err)) {
+          this.callbacks.onToast?.(
+            '저장 공간이 부족해 이미지를 저장할 수 없습니다. 휴지통을 비우거나 JSON 백업 후 정리해 주세요.'
+          );
+        } else {
+          this.callbacks.onToast?.('일부 이미지 압축에 실패했습니다.');
+        }
       }
     }
 
