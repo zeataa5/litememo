@@ -12,6 +12,7 @@
 PC에 Node.js나 Android Studio를 설치하지 않아도, `main` 브랜치에 푸시되거나 GitHub **Actions → Build Android APK → Run workflow**를 실행하면 자동으로 `.apk`가 생성됩니다.
 
 - **바로 설치하기 (권장):** GitHub 저장소의 **Releases → `android-latest`** 에서 `memo-lite-android.apk`를 스마트폰으로 직접 내려받아 설치하세요.
+- **덮어쓰기 업데이트 지원:** CI는 GitHub Secret(`ANDROID_DEBUG_KEYSTORE_BASE64`)에 등록된 고정 서명 키와 실행 번호 기반 `versionCode` 증가를 사용하므로, 추후 새 APK를 기존 앱 위에 덮어쓰기 설치해도 저장된 메모와 사진이 그대로 유지됩니다.
 - **워크플로 아티팩트:** 각 실행의 **Actions → Artifacts (`memo-lite-android-apk`)**에서도 30일간 다운로드할 수 있습니다.
 
 ---
