@@ -146,7 +146,7 @@ function createSampleNotes() {
   const now = Date.now();
   const sample1 = {
     id: 'note_welcome_sample',
-    title: '라이트메모 시작하기',
+    title: '메모 라이트 시작하기',
     icon: '✦',
     cover: 'warm-paper',
     tags: ['가이드', '아이디어'],

@@ -260,10 +260,10 @@ function sanitizeBackupImage(raw) {
  */
 export function validateBackupPayload(payload) {
   if (!isPlainObject(payload)) {
-    throw new Error('올바른 라이트메모 백업 JSON 파일이 아닙니다.');
+    throw new Error('올바른 메모 라이트 백업 JSON 파일이 아닙니다.');
   }
-  if (payload.app !== undefined && payload.app !== 'LiteMemo') {
-    throw new Error('라이트메모 백업 파일 형식이 아닙니다.');
+  if (payload.app !== undefined && payload.app !== 'LiteMemo' && payload.app !== 'MemoLite') {
+    throw new Error('메모 라이트 백업 파일 형식이 아닙니다.');
   }
   if (payload.version !== undefined && payload.version !== SUPPORTED_BACKUP_VERSION) {
     throw new Error(`지원하지 않는 백업 파일 버전(${payload.version})입니다.`);

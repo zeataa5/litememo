@@ -86,7 +86,7 @@ export class SidebarDrawer {
         const now = new Date();
         const pad = (n) => String(n).padStart(2, '0');
         const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
-        const fileName = `litememo-backup-${stamp}.json`;
+        const fileName = `memo-lite-backup-${stamp}.json`;
 
         let result;
         const cap = typeof window !== 'undefined' ? window.Capacitor : null;
@@ -122,7 +122,7 @@ export class SidebarDrawer {
           await cap.Plugins.Share.share({
             title: fileName,
             url: writtenUri,
-            dialogTitle: '라이트메모 JSON 백업 내보내기',
+            dialogTitle: '메모 라이트 JSON 백업 내보내기',
           });
         } else {
           const parts = [];

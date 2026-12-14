@@ -1,6 +1,6 @@
-# LiteMemo Capacitor 네이티브 앱 빌드 가이드
+# 메모 라이트 (Memo Lite) Capacitor 네이티브 앱 빌드 가이드
 
-라이트메모는 **GitHub Pages(웹 PWA)**와 **Capacitor 네이티브 앱(Android / iOS)**을 같은 코드베이스로 지원합니다.
+메모 라이트는 **GitHub Pages(웹 PWA)**와 **Capacitor 네이티브 앱(Android / iOS)**을 같은 코드베이스로 지원합니다.
 
 - **웹 / PWA 실행 시:** `IndexedDbStorageAdapter` 자동 선택 (`notes`, `images`, `image_meta`)
 - **Capacitor 네이티브 실행 시:** `CapacitorStorageAdapter` 자동 선택 (`@capacitor-community/sqlite` + `@capacitor/filesystem` — Android `DATA`, iOS `LIBRARY_NO_CLOUD`)

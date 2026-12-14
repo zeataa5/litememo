@@ -1,6 +1,6 @@
 {
   "appId": "com.litememo.app",
-  "appName": "라이트메모",
+  "appName": "메모 라이트",
   "webDir": "dist",
   "server": {
     "androidScheme": "https",

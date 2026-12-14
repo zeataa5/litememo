@@ -127,7 +127,7 @@ function downloadMarkdown(note) {
   const md = noteToMarkdown(note);
   const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
-  const safeName = (note.title || 'litememo').replace(/[\\/:*?"<>|]/g, '').trim() || 'litememo';
+  const safeName = (note.title || 'memo-lite').replace(/[\\/:*?"<>|]/g, '').trim() || 'memo-lite';
   const a = document.createElement('a');
   a.href = url;
   a.download = `${safeName}.md`;
@@ -335,7 +335,7 @@ async function bootstrap() {
     }
     try {
       const res = await shareOrCopyText({
-        title: (note.title || '라이트메모').trim(),
+        title: (note.title || '메모 라이트').trim(),
         text,
       });
       if (res === 'copied') {
@@ -443,7 +443,7 @@ async function bootstrap() {
 
   window.addEventListener('litememo:db-blocked', () => {
     showToast(
-      '다른 탭에서 라이트메모가 열려 있어 저장소 업그레이드가 대기 중입니다. 다른 탭을 닫아 주세요.',
+      '다른 탭에서 메모 라이트가 열려 있어 저장소 업그레이드가 대기 중입니다. 다른 탭을 닫아 주세요.',
       { multiline: true, duration: 6000 }
     );
   });

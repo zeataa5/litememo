@@ -1,6 +1,6 @@
 {
-  "name": "라이트메모 — 경량 노션 스타일 메모",
-  "short_name": "라이트메모",
+  "name": "메모 라이트 — 경량 노션 스타일 메모",
+  "short_name": "메모 라이트",
   "description": "모바일 키보드 상단 사진 첨부 툴바, 1080px WebP 자동 압축, IndexedDB 분리 저장, 3중 자동 저장을 지원하는 가벼운 노션 스타일 메모앱",
   "start_url": "./index.html",
   "display": "standalone",

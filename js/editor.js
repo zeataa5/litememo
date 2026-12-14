@@ -1560,7 +1560,7 @@ export class BlockEditor {
       const outcome = await shareOrDownloadBlob({
         blob: record.blob,
         fileName,
-        title: safeCap || '라이트메모 이미지',
+        title: safeCap || '메모 라이트 이미지',
       });
       this.callbacks.onToast?.(
         outcome === 'shared' ? '이미지 공유 창을 열었습니다.' : '압축 이미지를 저장했습니다.'

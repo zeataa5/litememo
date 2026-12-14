@@ -122,7 +122,7 @@ async function photoResultToFile(photo, baseName) {
  * Shares or downloads a binary Blob (e.g. compressed WebP image) cleanly
  * on Capacitor native (Filesystem CACHE + Share) or web (download link / Web Share).
  */
-export async function shareOrDownloadBlob({ blob, fileName, title = '라이트메모 이미지' }) {
+export async function shareOrDownloadBlob({ blob, fileName, title = '메모 라이트 이미지' }) {
   if (!blob) throw new Error('저장할 데이터가 없습니다.');
   const cap = getCap();
 
