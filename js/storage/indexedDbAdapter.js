@@ -3,16 +3,18 @@
  *
  * Stores:
  * - `notes`: structured note documents
+ * - `folders` (v3): 1-level folder definitions
  * - `images`: binary WebP image blobs + metadata
  * - `image_meta` (v2): lightweight image metadata without blobs, enabling
  *   zero-blob stats calculation and orphan cleanup
  */
 
-import { sortNoteRecords, toImageMeta } from './adapter.js';
+import { sortFolderRecords, sortNoteRecords, toImageMeta } from './adapter.js';
 
 const DB_NAME = 'LiteMemoDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NOTES = 'notes';
+const STORE_FOLDERS = 'folders';
 const STORE_IMAGES = 'images';
 const STORE_IMAGE_META = 'image_meta';
 
@@ -80,6 +82,11 @@ export class IndexedDbStorageAdapter {
               cursor.continue();
             };
           }
+        }
+
+        if (!db.objectStoreNames.contains(STORE_FOLDERS)) {
+          const folderStore = db.createObjectStore(STORE_FOLDERS, { keyPath: 'id' });
+          folderStore.createIndex('order', 'order', { unique: false });
         }
       };
 
@@ -183,6 +190,43 @@ export class IndexedDbStorageAdapter {
     }
   }
 
+  /* ==================== FOLDERS ==================== */
+
+  async getAllFolders() {
+    const db = await this.openDB();
+    const tx = db.transaction(STORE_FOLDERS, 'readonly');
+    const folders = await txRequest(tx.objectStore(STORE_FOLDERS).getAll());
+    return sortFolderRecords(folders);
+  }
+
+  async saveFolder(folder) {
+    const db = await this.openDB();
+    const tx = db.transaction(STORE_FOLDERS, 'readwrite');
+    tx.objectStore(STORE_FOLDERS).put(folder);
+    await txComplete(tx);
+    return folder;
+  }
+
+  async deleteFolder(folderId) {
+    const id = String(folderId);
+    const db = await this.openDB();
+    const tx = db.transaction([STORE_FOLDERS, STORE_NOTES], 'readwrite');
+    tx.objectStore(STORE_FOLDERS).delete(id);
+    const noteStore = tx.objectStore(STORE_NOTES);
+    const cursorReq = noteStore.openCursor();
+    cursorReq.onsuccess = (event) => {
+      const cursor = event.target.result;
+      if (!cursor) return;
+      const note = cursor.value;
+      if (note && note.folderId === id) {
+        note.folderId = null;
+        cursor.update(note);
+      }
+      cursor.continue();
+    };
+    await txComplete(tx);
+  }
+
   /* ==================== IMAGES ==================== */
 
   async saveImage(record) {
@@ -273,19 +317,27 @@ export class IndexedDbStorageAdapter {
     return txRequest(tx.objectStore(STORE_IMAGES).getAll());
   }
 
-  async importData(notes, images, mode = 'merge') {
+  async importData(notes, images, mode = 'merge', folders = []) {
     const db = await this.openDB();
-    const tx = db.transaction([STORE_NOTES, STORE_IMAGES, STORE_IMAGE_META], 'readwrite');
+    const tx = db.transaction(
+      [STORE_NOTES, STORE_IMAGES, STORE_IMAGE_META, STORE_FOLDERS],
+      'readwrite'
+    );
     const noteStore = tx.objectStore(STORE_NOTES);
     const imageStore = tx.objectStore(STORE_IMAGES);
     const metaStore = tx.objectStore(STORE_IMAGE_META);
+    const folderStore = tx.objectStore(STORE_FOLDERS);
 
     if (mode === 'replace') {
       noteStore.clear();
       imageStore.clear();
       metaStore.clear();
+      folderStore.clear();
     }
 
+    for (const folder of folders || []) {
+      folderStore.put(folder);
+    }
     for (const note of notes) {
       noteStore.put(note);
     }

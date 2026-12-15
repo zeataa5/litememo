@@ -9,6 +9,7 @@
  */
 
 import {
+  getAllFolders,
   getAllNotes,
   getImageRecord,
   importFolderBackupData,
@@ -246,7 +247,11 @@ function collectReferencedImageIds(notes) {
 async function syncToDirectoryHandle(dirHandle, expectedGen) {
   if (expectedGen !== unlinkGeneration) return null;
 
-  const [notes, imageMetas] = await Promise.all([getAllNotes(), listImageMeta()]);
+  const [notes, folders, imageMetas] = await Promise.all([
+    getAllNotes(),
+    getAllFolders(),
+    listImageMeta(),
+  ]);
   if (expectedGen !== unlinkGeneration) return null;
 
   const previouslyTracked = await readTrackedDiskFiles(dirHandle);
@@ -321,6 +326,7 @@ async function syncToDirectoryHandle(dirHandle, expectedGen) {
     format: 'folder-v1',
     version: 1,
     exportedAt: new Date().toISOString(),
+    folders,
     notes,
     images: manifestImages,
   };
@@ -340,6 +346,7 @@ async function syncToDirectoryHandle(dirHandle, expectedGen) {
 
   return {
     notesCount: notes.length,
+    foldersCount: folders.length,
     imagesCount: manifestImages.length,
     writtenImages,
     removedImages,
@@ -363,13 +370,33 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
   const validated = validateFolderNotesManifest(parsed);
 
   let notesToImport = validated.notes;
+  let foldersToImport = validated.folders || [];
   let imagesToLoad = validated.images;
   let keptLocalCount = 0;
 
   if (mode === 'merge') {
-    const [localNotes, localImageMetas] = await Promise.all([getAllNotes(), listImageMeta()]);
+    const [localNotes, localFolders, localImageMetas] = await Promise.all([
+      getAllNotes(),
+      getAllFolders(),
+      listImageMeta(),
+    ]);
     const localNotesById = new Map(localNotes.map((n) => [n.id, n]));
+    const localFoldersById = new Map(localFolders.map((f) => [f.id, f]));
     const localImageIds = new Set(localImageMetas.map((m) => m.id));
+
+    foldersToImport = [];
+    for (const folder of validated.folders || []) {
+      const localFolder = localFoldersById.get(folder.id);
+      if (!localFolder) {
+        foldersToImport.push(folder);
+        continue;
+      }
+      const backupTs = Number(folder.updatedAt) || 0;
+      const localTs = Number(localFolder.updatedAt) || 0;
+      if (backupTs > localTs) {
+        foldersToImport.push(folder);
+      }
+    }
 
     notesToImport = [];
     for (const note of validated.notes) {
@@ -452,22 +479,31 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
     }
   }
 
-  if (mode === 'merge' && notesToImport.length === 0 && imageRecords.length === 0) {
+  if (
+    mode === 'merge' &&
+    notesToImport.length === 0 &&
+    foldersToImport.length === 0 &&
+    imageRecords.length === 0
+  ) {
     return {
       notesCount: 0,
+      foldersCount: 0,
       keptLocalCount,
       imagesCount: 0,
       skippedNotes: validated.skippedNotes,
+      skippedFolders: validated.skippedFolders,
       skippedImages,
     };
   }
 
-  const res = await importFolderBackupData(notesToImport, imageRecords, mode);
+  const res = await importFolderBackupData(notesToImport, imageRecords, mode, foldersToImport);
   return {
     notesCount: res.notesCount,
+    foldersCount: res.foldersCount,
     keptLocalCount,
     imagesCount: res.imagesCount,
     skippedNotes: validated.skippedNotes,
+    skippedFolders: validated.skippedFolders,
     skippedImages,
   };
 }

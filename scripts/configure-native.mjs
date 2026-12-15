@@ -31,6 +31,8 @@ const ANDROID_APPLICATION_ATTRS = [
   ['android:usesCleartextTraffic', 'false'],
 ];
 
+const ANDROID_ACTIVITY_ATTRS = [['android:windowSoftInputMode', 'adjustResize']];
+
 const ANDROID_DATA_EXTRACTION_XML = `<?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
   <cloud-backup>
@@ -78,67 +80,96 @@ function detectEol(content) {
   return content.includes('\r\n') ? '\r\n' : '\n';
 }
 
+function upsertXmlTagAttrs(openBody, attrs, eol) {
+  let nextBody = openBody;
+  for (const [attrName, attrValue] of attrs) {
+    const existingAttrRe = new RegExp(
+      `(\\s)${escapeRegExp(attrName)}\\s*=\\s*(?:"[^"]*"|'[^']*')`,
+      'g',
+    );
+
+    let found = false;
+    nextBody = nextBody.replace(existingAttrRe, (_, ws) => {
+      found = true;
+      return `${ws}${attrName}="${attrValue}"`;
+    });
+
+    if (!found) {
+      const trailingWsMatch = nextBody.match(/([\r\n \t]*)$/);
+      const trailingWs = trailingWsMatch ? trailingWsMatch[1] : '';
+      const trimmedBody = nextBody.slice(0, nextBody.length - trailingWs.length);
+
+      if (nextBody.includes('\n')) {
+        const indentMatch = nextBody.match(/\r?\n([ \t]+)\S/);
+        const indent = indentMatch ? indentMatch[1] : '        ';
+        nextBody = `${trimmedBody}${eol}${indent}${attrName}="${attrValue}"${trailingWs}`;
+      } else {
+        nextBody = `${trimmedBody} ${attrName}="${attrValue}"${trailingWs}`;
+      }
+    }
+  }
+  return nextBody;
+}
+
+function patchTagInXml(content, tagName, attrs, eol, predicate = null) {
+  const tokenRe = new RegExp(
+    `<!--[\\s\\S]*?-->|(<${escapeRegExp(tagName)}(?=\\s|\\/?>)(?:"[^"]*"|'[^']*'|[^>"'/])*)(\\/?>)`,
+    'g',
+  );
+  let matched = false;
+  let match;
+  while ((match = tokenRe.exec(content)) !== null) {
+    if (!match[1]) continue;
+    if (predicate && !predicate(match[1])) continue;
+    matched = true;
+    const openBody = upsertXmlTagAttrs(match[1], attrs, eol);
+    const closeToken = match[2];
+    const start = match.index;
+    const end = start + match[0].length;
+    return {
+      matched,
+      content: `${content.slice(0, start)}${openBody}${closeToken}${content.slice(end)}`,
+    };
+  }
+  return { matched, content };
+}
+
 /**
- * Ensures `<application ...>` in AndroidManifest.xml has:
+ * Ensures `<application ...>` and main `<activity ...>` in AndroidManifest.xml have:
  * - `android:allowBackup="false"`
  * - `android:fullBackupContent="false"`
+ * - `android:dataExtractionRules="@xml/data_extraction_rules"`
+ * - `android:usesCleartextTraffic="false"`
+ * - `android:windowSoftInputMode="adjustResize"` on main `<activity>`
  *
  * Handles multiline tags, single-line tags, self-closing tags, existing
  * single/double-quoted values, and ignores XML comments.
  */
 export function patchAndroidManifest(content) {
   const eol = detectEol(content);
-  const tokenRe = /<!--[\s\S]*?-->|(<application(?=\s|\/?>)(?:"[^"]*"|'[^']*'|[^>"'/])*)(\/?>)/g;
-
-  let matched = false;
-  let match;
-  while ((match = tokenRe.exec(content)) !== null) {
-    if (!match[1]) {
-      // Matched an XML comment; skip it.
-      continue;
-    }
-
-    matched = true;
-    let openBody = match[1];
-    const closeToken = match[2];
-
-    for (const [attrName, attrValue] of ANDROID_APPLICATION_ATTRS) {
-      const existingAttrRe = new RegExp(
-        `(\\s)${escapeRegExp(attrName)}\\s*=\\s*(?:"[^"]*"|'[^']*')`,
-        'g',
-      );
-
-      let found = false;
-      openBody = openBody.replace(existingAttrRe, (_, ws) => {
-        found = true;
-        return `${ws}${attrName}="${attrValue}"`;
-      });
-
-      if (!found) {
-        const trailingWsMatch = openBody.match(/([\r\n \t]*)$/);
-        const trailingWs = trailingWsMatch ? trailingWsMatch[1] : '';
-        const trimmedBody = openBody.slice(0, openBody.length - trailingWs.length);
-
-        if (openBody.includes('\n')) {
-          const indentMatch = openBody.match(/\r?\n([ \t]+)\S/);
-          const indent = indentMatch ? indentMatch[1] : '        ';
-          openBody = `${trimmedBody}${eol}${indent}${attrName}="${attrValue}"${trailingWs}`;
-        } else {
-          openBody = `${trimmedBody} ${attrName}="${attrValue}"${trailingWs}`;
-        }
-      }
-    }
-
-    const start = match.index;
-    const end = start + match[0].length;
-    return `${content.slice(0, start)}${openBody}${closeToken}${content.slice(end)}`;
-  }
-
-  if (!matched) {
+  const appResult = patchTagInXml(content, 'application', ANDROID_APPLICATION_ATTRS, eol);
+  if (!appResult.matched) {
     throw new Error('Could not find <application> tag in AndroidManifest.xml');
   }
 
-  return content;
+  let updated = appResult.content;
+  const mainActivityPredicate = (openBody) =>
+    /android:name\s*=\s*(?:"[^"]*MainActivity"|'[^']*MainActivity')/.test(openBody);
+  const activityResult = patchTagInXml(
+    updated,
+    'activity',
+    ANDROID_ACTIVITY_ATTRS,
+    eol,
+    mainActivityPredicate,
+  );
+  if (activityResult.matched) {
+    updated = activityResult.content;
+  } else {
+    const fallbackActivity = patchTagInXml(updated, 'activity', ANDROID_ACTIVITY_ATTRS, eol);
+    updated = fallbackActivity.content;
+  }
+
+  return updated;
 }
 
 /**
@@ -227,7 +258,7 @@ export function configureAndroidManifest(rootDir) {
     writeFileSync(manifestPath, updated, 'utf8');
     status = 'updated';
     console.log(
-      `[configure-native] Updated ${manifestPath} (allowBackup="false", fullBackupContent="false", dataExtractionRules, usesCleartextTraffic="false").`,
+      `[configure-native] Updated ${manifestPath} (allowBackup="false", fullBackupContent="false", dataExtractionRules, usesCleartextTraffic="false", windowSoftInputMode="adjustResize").`,
     );
   } else {
     console.log(`[configure-native] ${manifestPath} is already up to date.`);

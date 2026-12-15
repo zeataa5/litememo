@@ -10,6 +10,7 @@ import { detectImageMimeFromBytes, sanitizeSafeId } from './security.js';
 
 const SUPPORTED_BACKUP_VERSION = 1;
 const MAX_NOTES = 10000;
+const MAX_FOLDERS = 500;
 const MAX_BLOCKS_PER_NOTE = 5000;
 const MAX_IMAGES = 5000;
 export const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB decoded limit per image
@@ -124,6 +125,39 @@ export function sanitizeBlock(raw, index = 0) {
   return block;
 }
 
+export function sanitizeFolder(raw, index = 0) {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
+  if (typeof raw.name !== 'string') return null;
+  const name = raw.name.trim().slice(0, 40);
+  if (!name) return null;
+
+  const id = sanitizeSafeId(raw.id, 'fld', index);
+  const icon =
+    typeof raw.icon === 'string' && raw.icon.trim()
+      ? raw.icon.trim().slice(0, 16)
+      : '📁';
+  const order = clampNonNegInt(raw.order, 100000);
+  const now = Date.now();
+  const createdAt =
+    typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) && raw.createdAt > 0
+      ? raw.createdAt
+      : now;
+  const updatedAt =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+      ? raw.updatedAt
+      : createdAt;
+
+  return {
+    id,
+    name,
+    icon,
+    order,
+    createdAt,
+    updatedAt,
+  };
+}
+
 export function sanitizeNote(raw) {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
@@ -136,6 +170,10 @@ export function sanitizeNote(raw) {
       : '📝';
   const cover =
     typeof raw.cover === 'string' && ALLOWED_COVERS.has(raw.cover) ? raw.cover : '';
+  const folderId =
+    typeof raw.folderId === 'string' && raw.folderId.trim()
+      ? sanitizeSafeId(raw.folderId, 'fld', 0)
+      : null;
 
   const tagsSet = new Set();
   if (Array.isArray(raw.tags)) {
@@ -174,6 +212,7 @@ export function sanitizeNote(raw) {
     title,
     icon,
     cover,
+    folderId,
     tags: Array.from(tagsSet),
     pinned: Boolean(raw.pinned),
     trashed: Boolean(raw.trashed),
@@ -282,6 +321,27 @@ function validateNotesEnvelope(payload) {
   if (Array.isArray(payload.images) && payload.images.length > MAX_IMAGES) {
     throw new Error(`이미지 개수가 허용 한도(${MAX_IMAGES}장)를 초과합니다.`);
   }
+  if (payload.folders !== undefined && !Array.isArray(payload.folders)) {
+    throw new Error('백업 파일의 폴더 목록(folders) 형식이 올바르지 않습니다.');
+  }
+  if (Array.isArray(payload.folders) && payload.folders.length > MAX_FOLDERS) {
+    throw new Error(`폴더 개수가 허용 한도(${MAX_FOLDERS}개)를 초과합니다.`);
+  }
+
+  const folders = [];
+  let skippedFolders = 0;
+  const seenFolderIds = new Set();
+  if (Array.isArray(payload.folders)) {
+    for (let i = 0; i < payload.folders.length; i++) {
+      const cleanFolder = sanitizeFolder(payload.folders[i], i);
+      if (!cleanFolder || seenFolderIds.has(cleanFolder.id)) {
+        skippedFolders++;
+      } else {
+        seenFolderIds.add(cleanFolder.id);
+        folders.push(cleanFolder);
+      }
+    }
+  }
 
   const notes = [];
   let skippedNotes = 0;
@@ -295,7 +355,7 @@ function validateNotesEnvelope(payload) {
     throw new Error('복원할 수 있는 유효한 메모가 없습니다.');
   }
 
-  return { notes, skippedNotes };
+  return { notes, folders, skippedNotes, skippedFolders };
 }
 
 /**
@@ -303,7 +363,7 @@ function validateNotesEnvelope(payload) {
  * Throws a descriptive Korean error if the top-level structure is invalid.
  */
 export function validateBackupPayload(payload) {
-  const { notes, skippedNotes } = validateNotesEnvelope(payload);
+  const { notes, folders, skippedNotes, skippedFolders } = validateNotesEnvelope(payload);
 
   const images = [];
   let skippedImages = 0;
@@ -321,8 +381,10 @@ export function validateBackupPayload(payload) {
 
   return {
     notes,
+    folders,
     images,
     skippedNotes,
+    skippedFolders,
     skippedImages,
   };
 }
@@ -331,7 +393,7 @@ export function validateBackupPayload(payload) {
  * Validates a folder backup `notes.json` manifest (notes + image file descriptors).
  */
 export function validateFolderNotesManifest(payload) {
-  const { notes, skippedNotes } = validateNotesEnvelope(payload);
+  const { notes, folders, skippedNotes, skippedFolders } = validateNotesEnvelope(payload);
 
   const images = [];
   let skippedImages = 0;
@@ -373,8 +435,10 @@ export function validateFolderNotesManifest(payload) {
 
   return {
     notes,
+    folders,
     images,
     skippedNotes,
+    skippedFolders,
     skippedImages,
   };
 }

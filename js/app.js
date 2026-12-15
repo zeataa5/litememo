@@ -163,6 +163,9 @@ async function bootstrap() {
       iconBtn: document.getElementById('pageIconBtn'),
       iconPopover: document.getElementById('iconPopover'),
       coverBtn: document.getElementById('coverCycleBtn'),
+      pageFolderBtn: document.getElementById('pageFolderBtn'),
+      pageFolderIcon: document.getElementById('pageFolderIcon'),
+      pageFolderName: document.getElementById('pageFolderName'),
       titleInput: document.getElementById('noteTitleInput'),
       tagsList: document.getElementById('noteTagsList'),
       tagInput: document.getElementById('addTagInput'),
@@ -186,6 +189,7 @@ async function bootstrap() {
       onFocusChange: (block) => toolbar.updateActiveState(block),
       onRequestAlbumImage: () => toolbar.triggerAlbumPicker(),
       onTagClick: (tag) => sidebar.filterByTagAndOpen(tag),
+      onOpenFolderPicker: (noteId) => sidebar.openFolderPickerModal(noteId),
     }
   );
 
@@ -217,6 +221,22 @@ async function bootstrap() {
       searchInput: document.getElementById('searchNotesInput'),
       searchClearBtn: document.getElementById('searchClearBtn'),
       sortBtn: document.getElementById('sortNotesBtn'),
+      foldersSection: document.getElementById('foldersSection'),
+      foldersCollapseBtn: document.getElementById('foldersCollapseBtn'),
+      addFolderBtn: document.getElementById('addFolderBtn'),
+      folderList: document.getElementById('folderList'),
+      folderFormModal: document.getElementById('folderFormModal'),
+      folderFormTitle: document.getElementById('folderFormTitle'),
+      folderIconGrid: document.getElementById('folderIconGrid'),
+      folderNameInput: document.getElementById('folderNameInput'),
+      folderFormError: document.getElementById('folderFormError'),
+      folderFormSubmitBtn: document.getElementById('folderFormSubmitBtn'),
+      folderFormDeleteBtn: document.getElementById('folderFormDeleteBtn'),
+      folderFormCancelBtn: document.getElementById('folderFormCancelBtn'),
+      folderPickerModal: document.getElementById('folderPickerModal'),
+      folderPickerList: document.getElementById('folderPickerList'),
+      folderPickerNewBtn: document.getElementById('folderPickerNewBtn'),
+      folderPickerCancelBtn: document.getElementById('folderPickerCancelBtn'),
       tagFilters: document.getElementById('tagFilterBar'),
       trashBar: document.getElementById('sidebarTrashBar'),
       trashCount: document.getElementById('sidebarTrashCount'),
@@ -297,6 +317,10 @@ async function bootstrap() {
     moreMenu.hidden = true;
     openTemplateModal();
   });
+  document.getElementById('moveFolderMenuBtn')?.addEventListener('click', () => {
+    moreMenu.hidden = true;
+    sidebar.openFolderPickerModal();
+  });
   document.getElementById('templateModalCloseBtn')?.addEventListener('click', () => {
     templateModal.hidden = true;
   });
@@ -325,8 +349,12 @@ async function bootstrap() {
   // More menu popover
   const moreBtn = document.getElementById('moreMenuBtn');
   const moreMenu = document.getElementById('moreMenuPopover');
+  const moveFolderMenuBtn = document.getElementById('moveFolderMenuBtn');
   moreBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (moveFolderMenuBtn) {
+      moveFolderMenuBtn.hidden = Boolean(store.getActiveNote()?.trashed);
+    }
     moreMenu.hidden = !moreMenu.hidden;
   });
   document.addEventListener('click', (e) => {
@@ -437,6 +465,16 @@ async function bootstrap() {
       }
       if (templateModal && !templateModal.hidden) {
         templateModal.hidden = true;
+        return;
+      }
+      const folderFormModal = document.getElementById('folderFormModal');
+      if (folderFormModal && !folderFormModal.hidden) {
+        sidebar.closeFolderFormModal();
+        return;
+      }
+      const folderPickerModal = document.getElementById('folderPickerModal');
+      if (folderPickerModal && !folderPickerModal.hidden) {
+        sidebar.closeFolderPickerModal();
         return;
       }
     }
@@ -565,6 +603,16 @@ async function bootstrap() {
         templateModal.hidden = true;
         return true;
       }
+      const folderFormModal = document.getElementById('folderFormModal');
+      if (folderFormModal && !folderFormModal.hidden) {
+        sidebar.closeFolderFormModal();
+        return true;
+      }
+      const folderPickerModal = document.getElementById('folderPickerModal');
+      if (folderPickerModal && !folderPickerModal.hidden) {
+        sidebar.closeFolderPickerModal();
+        return true;
+      }
       if (!moreMenu.hidden) {
         moreMenu.hidden = true;
         return true;
@@ -592,7 +640,9 @@ async function bootstrap() {
   }
   if (isCapacitorNative(cap) && typeof cap?.Plugins?.App?.addListener === 'function') {
     cap.Plugins.App.addListener('appStateChange', ({ isActive }) => {
-      if (!isActive && store.dirty) {
+      if (isActive) {
+        toolbar.syncViewportAfterResume();
+      } else if (store.dirty) {
         store.flushSave('앱 백그라운드 즉시 저장');
       }
     });

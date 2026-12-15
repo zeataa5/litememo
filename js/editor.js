@@ -125,6 +125,14 @@ export class BlockEditor {
       this.cycleCover();
     });
 
+    // Folder badge picker button
+    this.el.pageFolderBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const note = store.getActiveNote();
+      if (!note || note.trashed) return;
+      this.callbacks.onOpenFolderPicker?.(note.id);
+    });
+
     // Add tag inline input
     this.el.tagInput.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -284,6 +292,7 @@ export class BlockEditor {
     this.el.titleInput.readOnly = Boolean(note.trashed);
     this.autoResizeTextarea(this.el.titleInput);
 
+    this.renderFolderBadge();
     this.renderTags();
     this.renderBlocks();
     this.renderFooterStats();
@@ -297,8 +306,25 @@ export class BlockEditor {
     this.el.iconBtn.textContent = note.icon || '📝';
     this.el.trashBanner.hidden = !note.trashed;
     this.el.editorBody.classList.toggle('is-readonly', Boolean(note.trashed));
+    this.renderFolderBadge();
     this.renderTags();
     this.renderFooterStats();
+  }
+
+  renderFolderBadge() {
+    const btn = this.el.pageFolderBtn;
+    if (!btn) return;
+    const note = store.getActiveNote();
+    if (!note) return;
+    const folder = store.getFolderById(note.folderId);
+    if (this.el.pageFolderIcon) {
+      this.el.pageFolderIcon.textContent = folder ? folder.icon : '📄';
+    }
+    if (this.el.pageFolderName) {
+      this.el.pageFolderName.textContent = folder ? folder.name : '미분류';
+    }
+    btn.classList.toggle('has-folder', Boolean(folder));
+    btn.disabled = Boolean(note.trashed);
   }
 
   renderTags() {
@@ -1111,12 +1137,22 @@ export class BlockEditor {
       `textarea[data-block-id="${escapeCssAttrValue(blockId)}"]`
     );
     if (!textarea) return;
-    textarea.focus({ preventScroll: false });
+    textarea.focus({ preventScroll: true });
     if (typeof caretPos === 'number') {
       const clamped = Math.max(0, Math.min(caretPos, textarea.value.length));
       textarea.setSelectionRange(clamped, clamped);
     }
-    textarea.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    const scroller = this.el.scrollContainer;
+    if (scroller) {
+      const cRect = scroller.getBoundingClientRect();
+      const tRect = textarea.getBoundingClientRect();
+      const margin = 16;
+      if (tRect.top < cRect.top + margin) {
+        scroller.scrollTop += tRect.top - (cRect.top + margin);
+      } else if (tRect.bottom > cRect.bottom - margin) {
+        scroller.scrollTop += tRect.bottom - (cRect.bottom - margin);
+      }
+    }
   }
 
   /**
@@ -1391,13 +1427,16 @@ export class BlockEditor {
     menu.hidden = false;
 
     const rect = anchorEl.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const viewportH = vv ? vv.height : window.innerHeight;
+    const viewportW = vv ? vv.width : window.innerWidth;
     const menuHeight = Math.min(310, filtered.length * 48 + 16);
-    const spaceBelow = window.innerHeight - rect.bottom - 72;
+    const spaceBelow = viewportH - rect.bottom - 72;
     const top =
       spaceBelow >= menuHeight
         ? rect.bottom + 6
         : Math.max(56, rect.top - menuHeight - 6);
-    const left = Math.min(Math.max(12, rect.left), window.innerWidth - 272);
+    const left = Math.min(Math.max(12, rect.left), viewportW - 272);
 
     menu.style.top = `${top}px`;
     menu.style.left = `${left}px`;

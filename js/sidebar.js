@@ -22,6 +22,7 @@ import {
   supportsBackupEncryption,
 } from './security.js';
 import { isCapacitorNative } from './storage/index.js';
+import { hideNativeKeyboard } from './nativeBridge.js';
 import { formatBytes } from './imageCompressor.js';
 import {
   ensurePersistentStorage,
@@ -38,6 +39,9 @@ import {
   restoreFromLinkedFolder,
   unlinkLocalBackupFolder,
 } from './localFileBackup.js';
+
+const FOLDERS_COLLAPSED_KEY = 'litememo_folders_collapsed';
+const FOLDER_ICONS = ['📁', '💼', '🏠', '📚', '💡', '🛒', '✈️', '🎯', '❤️', '🔧', '🗓️', '🗂️'];
 
 function formatRelativeTime(ts) {
   if (!ts) return '';
@@ -63,8 +67,30 @@ export class SidebarDrawer {
     this.passwordModalMode = null; // 'export' | 'decrypt' | null
     this.passwordModalBusy = false;
     this.deferredInstallPrompt = null;
+    this.foldersCollapsed = this._readFoldersCollapsed();
+    this.folderFormMode = null; // 'create' | 'edit' | null
+    this.editingFolderId = null;
+    this.selectedFolderIcon = '📁';
+    this.assignAfterCreateNoteId = null;
+    this.folderPickerNoteId = null;
     this.bindEvents();
+    this.applyFoldersCollapsedState();
     this.bindInstallPromptEvents();
+  }
+
+  _readFoldersCollapsed() {
+    try {
+      return localStorage.getItem(FOLDERS_COLLAPSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  applyFoldersCollapsedState() {
+    this.el.foldersSection?.classList.toggle('is-collapsed', this.foldersCollapsed);
+    if (this.el.foldersCollapseBtn) {
+      this.el.foldersCollapseBtn.setAttribute('aria-expanded', String(!this.foldersCollapsed));
+    }
   }
 
   bindEvents() {
@@ -89,6 +115,55 @@ export class SidebarDrawer {
       this.el.searchClearBtn.hidden = true;
       store.setSearchQuery('');
       this.el.searchInput.focus();
+    });
+
+    // Folders section collapse & add button
+    this.el.foldersCollapseBtn?.addEventListener('click', () => {
+      this.foldersCollapsed = !this.foldersCollapsed;
+      try {
+        localStorage.setItem(FOLDERS_COLLAPSED_KEY, this.foldersCollapsed ? '1' : '0');
+      } catch {
+        /* ignore */
+      }
+      this.applyFoldersCollapsedState();
+    });
+
+    this.el.addFolderBtn?.addEventListener('click', () => {
+      this.openFolderCreateModal();
+    });
+
+    // Folder form modal (create / edit / delete)
+    this.el.folderFormSubmitBtn?.addEventListener('click', () => {
+      this.submitFolderForm();
+    });
+    this.el.folderFormDeleteBtn?.addEventListener('click', () => {
+      this.handleDeleteFolder();
+    });
+    this.el.folderFormCancelBtn?.addEventListener('click', () => {
+      this.closeFolderFormModal();
+    });
+    this.el.folderFormModal?.addEventListener('click', (e) => {
+      if (e.target === this.el.folderFormModal) this.closeFolderFormModal();
+    });
+    this.el.folderNameInput?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        this.submitFolderForm();
+      }
+    });
+
+    // Folder picker modal (assign note to folder)
+    this.el.folderPickerNewBtn?.addEventListener('click', () => {
+      const targetNoteId = this.folderPickerNoteId;
+      this.closeFolderPickerModal();
+      this.openFolderCreateModal({ assignNoteId: targetNoteId });
+    });
+    this.el.folderPickerCancelBtn?.addEventListener('click', () => {
+      this.closeFolderPickerModal();
+    });
+    this.el.folderPickerModal?.addEventListener('click', (e) => {
+      if (e.target === this.el.folderPickerModal) this.closeFolderPickerModal();
     });
 
     // Sort cycle button (updated -> created -> title)
@@ -406,11 +481,14 @@ export class SidebarDrawer {
     const validated = validateBackupPayload(payload);
     this.pendingRestorePayload = payload;
     const skippedParts = [];
+    if (validated.skippedFolders > 0) skippedParts.push(`폴더 ${validated.skippedFolders}개`);
     if (validated.skippedNotes > 0) skippedParts.push(`메모 ${validated.skippedNotes}개`);
     if (validated.skippedImages > 0) skippedParts.push(`이미지 ${validated.skippedImages}장`);
     const skippedNote =
       skippedParts.length > 0 ? ` (유효하지 않은 ${skippedParts.join(', ')} 제외)` : '';
-    this.el.restoreSummary.textContent = `메모 ${validated.notes.length}개와 압축 이미지 ${validated.images.length}장이 포함된 백업 파일입니다.${skippedNote} 복원 방식을 선택해 주세요.`;
+    const folderSummary =
+      validated.folders?.length > 0 ? `폴더 ${validated.folders.length}개, ` : '';
+    this.el.restoreSummary.textContent = `${folderSummary}메모 ${validated.notes.length}개와 압축 이미지 ${validated.images.length}장이 포함된 백업 파일입니다.${skippedNote} 복원 방식을 선택해 주세요.`;
     this.el.restoreModal.hidden = false;
   }
 
@@ -760,8 +838,10 @@ export class SidebarDrawer {
       await store.reloadFromDB();
       this.render();
       this.refreshStorageStats();
+      const folderSummary =
+        result.foldersCount > 0 ? `폴더 ${result.foldersCount}개, ` : '';
       this.callbacks.onToast?.(
-        `복원 완료 (${mode === 'replace' ? '덮어쓰기' : '병합'}) · 메모 ${result.notesCount}개, 이미지 ${result.imagesCount}장`
+        `복원 완료 (${mode === 'replace' ? '덮어쓰기' : '병합'}) · ${folderSummary}메모 ${result.notesCount}개, 이미지 ${result.imagesCount}장`
       );
     } catch (err) {
       console.error(err);
@@ -770,6 +850,17 @@ export class SidebarDrawer {
   }
 
   open() {
+    if (window.innerWidth < 960) {
+      const active = document.activeElement;
+      if (
+        active &&
+        !this.el.drawer.contains(active) &&
+        typeof active.blur === 'function'
+      ) {
+        active.blur();
+        hideNativeKeyboard();
+      }
+    }
     this.isOpen = true;
     this.el.drawer.classList.add('is-open');
     this.el.backdrop.hidden = false;
@@ -809,6 +900,7 @@ export class SidebarDrawer {
   }
 
   filterByTagAndOpen(tag) {
+    store.filterFolderId = null;
     store.setFilterTag(tag);
     if (window.innerWidth < 960) {
       this.open();
@@ -817,11 +909,301 @@ export class SidebarDrawer {
     }
   }
 
+  /* ==================== FOLDER MODALS ==================== */
+
+  renderFolderIconGrid() {
+    const grid = this.el.folderIconGrid;
+    if (!grid) return;
+    grid.replaceChildren();
+    for (const icon of FOLDER_ICONS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `folder-icon-choice ${this.selectedFolderIcon === icon ? 'is-active' : ''}`;
+      btn.textContent = icon;
+      btn.setAttribute('role', 'radio');
+      btn.setAttribute('aria-checked', String(this.selectedFolderIcon === icon));
+      btn.addEventListener('click', () => {
+        this.selectedFolderIcon = icon;
+        this.renderFolderIconGrid();
+      });
+      grid.appendChild(btn);
+    }
+  }
+
+  setFolderFormError(msg = '') {
+    if (!this.el.folderFormError) return;
+    this.el.folderFormError.textContent = msg;
+    this.el.folderFormError.hidden = !msg;
+  }
+
+  openFolderCreateModal({ assignNoteId = null } = {}) {
+    const modal = this.el.folderFormModal;
+    if (!modal) return;
+    this.folderFormMode = 'create';
+    this.editingFolderId = null;
+    this.assignAfterCreateNoteId = assignNoteId;
+    this.selectedFolderIcon = '📁';
+
+    if (this.el.folderFormTitle) this.el.folderFormTitle.textContent = '새 폴더';
+    if (this.el.folderFormSubmitBtn) {
+      this.el.folderFormSubmitBtn.textContent = assignNoteId ? '만들고 이동' : '만들기';
+    }
+    if (this.el.folderFormDeleteBtn) this.el.folderFormDeleteBtn.hidden = true;
+    if (this.el.folderNameInput) this.el.folderNameInput.value = '';
+    this.setFolderFormError('');
+    this.renderFolderIconGrid();
+    modal.hidden = false;
+    setTimeout(() => this.el.folderNameInput?.focus(), 40);
+  }
+
+  openFolderEditModal(folderId) {
+    const modal = this.el.folderFormModal;
+    const folder = store.getFolderById(folderId);
+    if (!modal || !folder) return;
+
+    this.folderFormMode = 'edit';
+    this.editingFolderId = folder.id;
+    this.assignAfterCreateNoteId = null;
+    this.selectedFolderIcon = folder.icon || '📁';
+
+    if (this.el.folderFormTitle) this.el.folderFormTitle.textContent = '폴더 수정';
+    if (this.el.folderFormSubmitBtn) this.el.folderFormSubmitBtn.textContent = '저장';
+    if (this.el.folderFormDeleteBtn) this.el.folderFormDeleteBtn.hidden = false;
+    if (this.el.folderNameInput) this.el.folderNameInput.value = folder.name || '';
+    this.setFolderFormError('');
+    this.renderFolderIconGrid();
+    modal.hidden = false;
+    setTimeout(() => {
+      this.el.folderNameInput?.focus();
+      this.el.folderNameInput?.select();
+    }, 40);
+  }
+
+  closeFolderFormModal() {
+    if (this.el.folderFormModal) this.el.folderFormModal.hidden = true;
+    this.setFolderFormError('');
+    this.folderFormMode = null;
+    this.editingFolderId = null;
+    this.assignAfterCreateNoteId = null;
+  }
+
+  async submitFolderForm() {
+    if (!this.folderFormMode) return;
+    const name = this.el.folderNameInput?.value || '';
+    try {
+      if (this.folderFormMode === 'create') {
+        const assignNoteId = this.assignAfterCreateNoteId;
+        const folder = await store.createFolder({
+          name,
+          icon: this.selectedFolderIcon,
+        });
+        if (this.foldersCollapsed) {
+          this.foldersCollapsed = false;
+          try {
+            localStorage.setItem(FOLDERS_COLLAPSED_KEY, '0');
+          } catch {
+            /* ignore */
+          }
+          this.applyFoldersCollapsedState();
+        }
+        this.closeFolderFormModal();
+        if (assignNoteId) {
+          await store.moveNoteToFolder(assignNoteId, folder.id);
+          this.callbacks.onToast?.(`'${folder.name}' 폴더를 만들고 이동했습니다.`);
+        } else {
+          this.callbacks.onToast?.(`'${folder.name}' 폴더를 만들었습니다.`);
+        }
+      } else if (this.folderFormMode === 'edit' && this.editingFolderId) {
+        const folder = await store.updateFolder(this.editingFolderId, {
+          name,
+          icon: this.selectedFolderIcon,
+        });
+        this.closeFolderFormModal();
+        this.callbacks.onToast?.(`'${folder.name}' 폴더를 수정했습니다.`);
+      }
+    } catch (err) {
+      this.setFolderFormError(err?.message || '폴더 저장 중 오류가 발생했습니다.');
+      this.el.folderNameInput?.focus();
+    }
+  }
+
+  async handleDeleteFolder() {
+    if (this.folderFormMode !== 'edit' || !this.editingFolderId) return;
+    const folder = store.getFolderById(this.editingFolderId);
+    if (!folder) {
+      this.closeFolderFormModal();
+      return;
+    }
+    const noteCount = store.notes.filter((n) => !n.trashed && n.folderId === folder.id).length;
+    if (
+      !confirm(
+        `'${folder.name}' 폴더를 삭제할까요?\n안의 메모 ${noteCount}개는 삭제되지 않고 '미분류'로 이동합니다.`
+      )
+    ) {
+      return;
+    }
+    await store.deleteFolder(folder.id);
+    this.closeFolderFormModal();
+    this.callbacks.onToast?.(`'${folder.name}' 폴더를 삭제했습니다.`);
+  }
+
+  openFolderPickerModal(noteId = store.activeNoteId) {
+    const modal = this.el.folderPickerModal;
+    const listEl = this.el.folderPickerList;
+    const note = store.notes.find((n) => n.id === noteId);
+    if (!modal || !listEl || !note || note.trashed) return;
+
+    if (
+      window.innerWidth < 960 &&
+      document.activeElement &&
+      !modal.contains(document.activeElement) &&
+      typeof document.activeElement.blur === 'function'
+    ) {
+      document.activeElement.blur();
+      hideNativeKeyboard();
+    }
+
+    this.folderPickerNoteId = note.id;
+    const currentFolderId = store.getValidFolderId(note.folderId);
+    listEl.replaceChildren();
+
+    const addOption = (id, icon, name) => {
+      const isSelected = currentFolderId === id;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `folder-picker-item ${isSelected ? 'is-selected' : ''}`;
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(isSelected));
+
+      const left = document.createElement('span');
+      left.className = 'folder-picker-item-left';
+      const iconEl = document.createElement('span');
+      iconEl.textContent = icon;
+      const nameEl = document.createElement('span');
+      nameEl.className = 'folder-picker-item-name';
+      nameEl.textContent = name;
+      left.append(iconEl, nameEl);
+
+      btn.appendChild(left);
+      if (isSelected) {
+        const check = document.createElement('span');
+        check.className = 'folder-picker-check';
+        check.textContent = '✓';
+        btn.appendChild(check);
+      }
+
+      btn.addEventListener('click', async () => {
+        this.closeFolderPickerModal();
+        const moved = await store.moveNoteToFolder(note.id, id);
+        if (moved) {
+          this.callbacks.onToast?.(
+            id ? `'${name}' 폴더로 이동했습니다.` : "'미분류'로 이동했습니다."
+          );
+        }
+      });
+
+      listEl.appendChild(btn);
+    };
+
+    addOption(null, '📄', '미분류');
+    for (const folder of store.folders) {
+      addOption(folder.id, folder.icon || '📁', folder.name);
+    }
+
+    modal.hidden = false;
+  }
+
+  closeFolderPickerModal() {
+    if (this.el.folderPickerModal) this.el.folderPickerModal.hidden = true;
+    this.folderPickerNoteId = null;
+  }
+
   render() {
+    this.renderFolderList();
     this.renderSortButton();
     this.renderTagFilters();
     this.renderTrashBar();
     this.renderNoteList();
+  }
+
+  renderFolderList() {
+    const list = this.el.folderList;
+    if (!list) return;
+    list.replaceChildren();
+
+    const { totalActive, unfiledCount, byFolderId } = store.getFolderCounts();
+    const isTrashActive = store.filterTag === '__trash__';
+
+    const createRow = ({ label, icon, count, filterVal, folderIdForEdit = null }) => {
+      const row = document.createElement('div');
+      row.className = 'folder-row';
+      row.setAttribute('role', 'listitem');
+
+      const isActive = !isTrashActive && store.filterFolderId === filterVal;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `folder-item-btn ${isActive ? 'is-active' : ''}`;
+
+      const iconEl = document.createElement('span');
+      iconEl.className = 'folder-item-icon';
+      iconEl.textContent = icon;
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'folder-item-name';
+      nameEl.textContent = label;
+
+      const countEl = document.createElement('span');
+      countEl.className = 'folder-item-count';
+      countEl.textContent = String(count);
+
+      btn.append(iconEl, nameEl, countEl);
+      btn.addEventListener('click', () => {
+        store.setFilterFolder(filterVal);
+      });
+      row.appendChild(btn);
+
+      if (folderIdForEdit) {
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'folder-edit-btn';
+        editBtn.title = '폴더 수정 / 삭제';
+        editBtn.setAttribute('aria-label', `${label} 폴더 수정`);
+        editBtn.textContent = '⋯';
+        editBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.openFolderEditModal(folderIdForEdit);
+        });
+        row.appendChild(editBtn);
+      }
+
+      list.appendChild(row);
+    };
+
+    createRow({
+      label: '전체 메모',
+      icon: '📚',
+      count: totalActive,
+      filterVal: null,
+    });
+
+    for (const folder of store.folders) {
+      createRow({
+        label: folder.name,
+        icon: folder.icon || '📁',
+        count: byFolderId.get(folder.id) || 0,
+        filterVal: folder.id,
+        folderIdForEdit: folder.id,
+      });
+    }
+
+    if (store.folders.length > 0 || store.filterFolderId === '__unfiled__') {
+      createRow({
+        label: '미분류',
+        icon: '📄',
+        count: unfiledCount,
+        filterVal: '__unfiled__',
+      });
+    }
   }
 
   renderSortButton() {
@@ -852,8 +1234,16 @@ export class SidebarDrawer {
     const wrap = this.el.tagFilters;
     wrap.replaceChildren();
 
-    const activeCount = store.notes.filter((n) => !n.trashed).length;
-    const pinnedCount = store.notes.filter((n) => !n.trashed && n.pinned).length;
+    const scopeFolder = store.filterTag !== '__trash__' ? store.filterFolderId : null;
+    const activeCount = store.notes.filter(
+      (n) => !n.trashed && (!scopeFolder || store._noteMatchesFolderFilter(n, scopeFolder))
+    ).length;
+    const pinnedCount = store.notes.filter(
+      (n) =>
+        !n.trashed &&
+        n.pinned &&
+        (!scopeFolder || store._noteMatchesFolderFilter(n, scopeFolder))
+    ).length;
     const trashCount = store.notes.filter((n) => n.trashed).length;
 
     const addChip = (label, value, count, extraClass = '') => {
@@ -898,8 +1288,14 @@ export class SidebarDrawer {
         empty.textContent = '휴지통이 비어 있습니다.';
       } else if (store.searchQuery.trim()) {
         empty.textContent = '검색 결과가 없습니다.';
-      } else {
+      } else if (store.filterTag) {
         empty.textContent = '해당 태그의 메모가 없습니다.';
+      } else if (store.filterFolderId === '__unfiled__') {
+        empty.textContent = '미분류 메모가 없습니다.';
+      } else if (store.filterFolderId) {
+        empty.textContent = '이 폴더에 메모가 없습니다.';
+      } else {
+        empty.textContent = '메모가 없습니다.';
       }
       list.appendChild(empty);
       return;
@@ -939,6 +1335,14 @@ export class SidebarDrawer {
 
       const metaRow = document.createElement('div');
       metaRow.className = 'note-item-meta';
+
+      const noteFolder = store.getFolderById(note.folderId);
+      if (noteFolder && (store.filterTag === '__trash__' || store.filterFolderId !== noteFolder.id)) {
+        const fEl = document.createElement('span');
+        fEl.className = 'note-item-folder';
+        fEl.textContent = `${noteFolder.icon || '📁'} ${noteFolder.name}`;
+        metaRow.appendChild(fEl);
+      }
 
       for (const tag of (note.tags || []).slice(0, 3)) {
         const tEl = document.createElement('span');

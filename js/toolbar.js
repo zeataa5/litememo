@@ -5,37 +5,199 @@
  */
 
 import { store } from './store.js';
-import { pickNativePhotos, bindNativeKeyboardSync } from './nativeBridge.js';
+import { pickNativePhotos, bindNativeKeyboardSync, hideNativeKeyboard } from './nativeBridge.js';
 
 export class KeyboardToolbar {
   constructor(elements, handlers = {}) {
     this.el = elements;
     this.handlers = handlers;
+    this._syncViewportFn = null;
+    this._resetNativeKbStateFn = null;
+    this._settleTimers = [];
     this.bindViewportTracking();
-    bindNativeKeyboardSync();
     this.bindButtons();
+  }
+
+  _clearSettleTimers() {
+    while (this._settleTimers.length > 0) {
+      clearTimeout(this._settleTimers.pop());
+    }
+  }
+
+  _scheduleSettleSync(delayMs) {
+    const id = setTimeout(() => {
+      this._settleTimers = this._settleTimers.filter((t) => t !== id);
+      this._syncViewportFn?.();
+    }, delayMs);
+    this._settleTimers.push(id);
+  }
+
+  _isEditableFocused() {
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) {
+      return false;
+    }
+    if (active.isContentEditable) return true;
+    const tag = active.tagName;
+    if (tag === 'TEXTAREA') return !active.readOnly && !active.disabled;
+    if (tag === 'INPUT') {
+      if (active.readOnly || active.disabled) return false;
+      const nonTextTypes = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'hidden', 'range', 'color']);
+      return !nonTextTypes.has((active.type || 'text').toLowerCase());
+    }
+    return false;
   }
 
   bindViewportTracking() {
     const root = document.documentElement;
+    let lastWidth = window.innerWidth;
+    let baselineHeight = Math.round(window.visualViewport?.height || window.innerHeight);
+    let nativeKbOpen = false;
+    let nativeKbHeight = 0;
+    let nativeFallbackInset = 0;
+    let fallbackCheckTimer = null;
 
-    const updateKeyboardOffset = () => {
-      const vv = window.visualViewport;
-      if (!vv) {
-        root.style.setProperty('--kb-offset', '0px');
-        return;
+    const resetScroll = () => {
+      if (window.scrollY !== 0 || window.scrollX !== 0) {
+        window.scrollTo(0, 0);
       }
-      const offset = Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop)));
-      root.style.setProperty('--kb-offset', `${offset}px`);
-      document.body.classList.toggle('keyboard-open', offset > 90);
+      if (document.documentElement.scrollTop !== 0) {
+        document.documentElement.scrollTop = 0;
+      }
+      if (document.body.scrollTop !== 0) {
+        document.body.scrollTop = 0;
+      }
     };
 
+    const syncViewport = () => {
+      resetScroll();
+
+      const vv = window.visualViewport;
+      const winW = window.innerWidth;
+      const winH = window.innerHeight;
+
+      if (Math.abs(winW - lastWidth) > 2) {
+        lastWidth = winW;
+        baselineHeight = Math.round(vv ? vv.height : winH);
+        nativeFallbackInset = 0;
+      }
+
+      if (vv && Math.abs((vv.scale || 1) - 1) > 0.05) {
+        return;
+      }
+
+      const vvH = vv ? vv.height : winH;
+      const vvTop = vv ? Math.max(0, vv.offsetTop) : 0;
+      const shrunkFromWindow = Math.max(0, winH - vvH);
+      const shrunkFromBaseline = Math.max(0, baselineHeight - vvH);
+
+      if (
+        vvH > baselineHeight ||
+        (!nativeKbOpen && !this._isEditableFocused() && shrunkFromWindow < 20)
+      ) {
+        baselineHeight = Math.round(vvH);
+      }
+
+      // Guard against double-offset when the WebView/OS already resized
+      if (nativeKbOpen && (shrunkFromWindow >= 80 || shrunkFromBaseline >= 80)) {
+        nativeFallbackInset = 0;
+      }
+
+      if (nativeFallbackInset > 0) {
+        root.style.setProperty(
+          '--app-height',
+          `${Math.max(200, Math.round(vvH - nativeFallbackInset))}px`
+        );
+        root.style.setProperty('--vv-top', `${Math.round(vvTop)}px`);
+      } else if (vv && (shrunkFromWindow > 1 || vvTop > 1)) {
+        root.style.setProperty('--app-height', `${Math.round(vvH)}px`);
+        root.style.setProperty('--vv-top', `${Math.round(vvTop)}px`);
+      } else {
+        root.style.setProperty('--app-height', '100%');
+        root.style.setProperty('--vv-top', '0px');
+      }
+
+      const kbOpen = nativeKbOpen || shrunkFromWindow > 90 || shrunkFromBaseline > 100;
+      document.body.classList.toggle('keyboard-open', kbOpen);
+    };
+
+    this._syncViewportFn = syncViewport;
+    this._resetNativeKbStateFn = () => {
+      nativeKbOpen = false;
+      nativeKbHeight = 0;
+      nativeFallbackInset = 0;
+      if (fallbackCheckTimer) {
+        clearTimeout(fallbackCheckTimer);
+        fallbackCheckTimer = null;
+      }
+    };
+
+    bindNativeKeyboardSync({
+      onShow: (h) => {
+        nativeKbOpen = true;
+        nativeKbHeight = Math.max(0, Math.round(h));
+        if (fallbackCheckTimer) clearTimeout(fallbackCheckTimer);
+        syncViewport();
+
+        fallbackCheckTimer = setTimeout(() => {
+          fallbackCheckTimer = null;
+          if (!nativeKbOpen) return;
+          const curVvH = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+          const curShrunkWin = Math.max(0, window.innerHeight - curVvH);
+          const curShrunkBase = Math.max(0, baselineHeight - curVvH);
+          if (Math.max(curShrunkWin, curShrunkBase) < 80 && nativeKbHeight > 80) {
+            nativeFallbackInset = nativeKbHeight;
+            syncViewport();
+          }
+        }, 140);
+      },
+      onHide: () => {
+        this._resetNativeKbStateFn();
+        syncViewport();
+        this._scheduleSettleSync(80);
+        this._scheduleSettleSync(260);
+      },
+    });
+
     if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', updateKeyboardOffset);
-      window.visualViewport.addEventListener('scroll', updateKeyboardOffset);
+      window.visualViewport.addEventListener('resize', syncViewport);
+      window.visualViewport.addEventListener('scroll', syncViewport);
     }
-    window.addEventListener('resize', updateKeyboardOffset);
-    updateKeyboardOffset();
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', () => {
+      this._scheduleSettleSync(120);
+      this._scheduleSettleSync(320);
+      syncViewport();
+    });
+    window.addEventListener('focus', syncViewport);
+    window.addEventListener('scroll', () => {
+      resetScroll();
+      syncViewport();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        this.syncViewportAfterResume();
+      }
+    });
+    document.addEventListener('focusout', () => {
+      requestAnimationFrame(() => {
+        if (!this._isEditableFocused()) {
+          this._scheduleSettleSync(120);
+          this._scheduleSettleSync(320);
+        }
+      });
+    });
+
+    syncViewport();
+  }
+
+  syncViewportAfterResume() {
+    if (!this._isEditableFocused()) {
+      this._resetNativeKbStateFn?.();
+    }
+    window.scrollTo(0, 0);
+    this._syncViewportFn?.();
+    this._scheduleSettleSync(160);
   }
 
   bindButtons() {
@@ -85,6 +247,7 @@ export class KeyboardToolbar {
           if (document.activeElement && typeof document.activeElement.blur === 'function') {
             document.activeElement.blur();
           }
+          hideNativeKeyboard();
           break;
       }
     });

@@ -52,6 +52,20 @@ export function deleteNotePermanent(noteId) {
   return activeAdapter.deleteNotePermanent(noteId);
 }
 
+/* ==================== FOLDERS ==================== */
+
+export function getAllFolders() {
+  return activeAdapter.getAllFolders();
+}
+
+export function saveFolder(folder) {
+  return activeAdapter.saveFolder(folder);
+}
+
+export function deleteFolder(folderId) {
+  return activeAdapter.deleteFolder(folderId);
+}
+
 /* ==================== IMAGES ==================== */
 
 export function saveImageRecord(record) {
@@ -173,14 +187,17 @@ function serializeImageRecord(img, dataUrl) {
  * so large photo libraries never hold all binary blobs + Base64 strings in RAM at once.
  */
 export async function exportBackupStream(writeChunk) {
-  const [notes, imageMetas] = await Promise.all([
+  const [notes, folders, imageMetas] = await Promise.all([
     activeAdapter.getAllNotes(),
+    activeAdapter.getAllFolders(),
     activeAdapter.listImageMeta(),
   ]);
 
   const header =
     '{"app":"LiteMemo","version":1,"exportedAt":' +
     JSON.stringify(new Date().toISOString()) +
+    ',"folders":' +
+    JSON.stringify(folders) +
     ',"notes":' +
     JSON.stringify(notes) +
     ',"images":[';
@@ -198,12 +215,13 @@ export async function exportBackupStream(writeChunk) {
   }
 
   await writeChunk(']}');
-  return { notesCount: notes.length, imagesCount: emittedImages };
+  return { notesCount: notes.length, foldersCount: folders.length, imagesCount: emittedImages };
 }
 
 export async function exportBackupJSON() {
-  const [notes, imageMetas] = await Promise.all([
+  const [notes, folders, imageMetas] = await Promise.all([
     activeAdapter.getAllNotes(),
+    activeAdapter.getAllFolders(),
     activeAdapter.listImageMeta(),
   ]);
   const serializedImages = [];
@@ -220,13 +238,14 @@ export async function exportBackupJSON() {
     app: 'LiteMemo',
     version: 1,
     exportedAt: new Date().toISOString(),
+    folders,
     notes,
     images: serializedImages,
   };
 }
 
 /**
- * Validates, sanitizes, and restores notes and images from a parsed JSON backup.
+ * Validates, sanitizes, and restores notes, folders, and images from a parsed JSON backup.
  * mode: 'merge' (default) keeps existing notes and overwrites matching IDs,
  *       'replace' clears existing data first.
  */
@@ -235,27 +254,31 @@ export async function importBackupJSON(payload, mode = 'merge') {
     throw new Error('지원하지 않는 복원 모드입니다.');
   }
 
-  const { notes, images, skippedNotes, skippedImages } = validateBackupPayload(payload);
-  await activeAdapter.importData(notes, images, mode);
+  const { notes, folders, images, skippedNotes, skippedFolders, skippedImages } =
+    validateBackupPayload(payload);
+  await activeAdapter.importData(notes, images, mode, folders);
 
   return {
     notesCount: notes.length,
+    foldersCount: folders.length,
     imagesCount: images.length,
     skippedNotes,
+    skippedFolders,
     skippedImages,
   };
 }
 
 /**
- * Persists pre-validated notes and image blobs restored from a local folder backup.
+ * Persists pre-validated notes, folders, and image blobs restored from a local folder backup.
  */
-export async function importFolderBackupData(notes, images, mode = 'merge') {
+export async function importFolderBackupData(notes, images, mode = 'merge', folders = []) {
   if (mode !== 'merge' && mode !== 'replace') {
     throw new Error('지원하지 않는 복원 모드입니다.');
   }
-  await activeAdapter.importData(notes, images, mode);
+  await activeAdapter.importData(notes, images, mode, folders);
   return {
     notesCount: notes.length,
+    foldersCount: folders.length,
     imagesCount: images.length,
   };
 }

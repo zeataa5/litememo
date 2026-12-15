@@ -36,7 +36,12 @@
       encryptBackupText,
       decryptBackupEnvelope,
     } from '../js/security.js';
-    import { sanitizeNote, validateBackupPayload } from '../js/backupValidator.js';
+    import {
+      sanitizeFolder,
+      sanitizeNote,
+      validateBackupPayload,
+      validateFolderNotesManifest,
+    } from '../js/backupValidator.js';
 
     const lines = [];
     let passed = 0;
@@ -335,6 +340,64 @@
         const longEnv = await encryptBackupText('{"a":1}', 'p'.repeat(300));
         const back = await decryptBackupEnvelope(longEnv, 'p'.repeat(300));
         assert(back.a === 1, 'long password roundtrip');
+      });
+
+      // 8. Folder validation, deterministic folderId mapping & v1 backward compatibility
+      await runTest('8. folder sanitization, deterministic folderId mapping & backward compatibility', async () => {
+        assert(sanitizeFolder(null) === null, 'null folder rejected');
+        assert(sanitizeFolder({ id: 'f1', name: '   ' }) === null, 'blank folder name rejected');
+        assert(sanitizeFolder({ id: '', name: '업무' }) === null, 'empty folder id rejected');
+
+        const longNameFolder = sanitizeFolder({ id: 'fld_1', name: '가'.repeat(60), icon: '💼', order: 3 });
+        assert(longNameFolder && longNameFolder.name.length === 40, 'folder name clamped to 40 chars');
+        assert(longNameFolder.icon === '💼', 'folder icon preserved');
+        assert(longNameFolder.order === 3, 'folder order preserved');
+
+        // Dirty IDs match deterministically across folders[].id and notes[].folderId
+        const dirtyWithFolders = {
+          app: 'LiteMemo',
+          version: 1,
+          folders: [
+            { id: 'fld"1', name: '  업무 폴더  ', icon: '💼', order: 0 },
+            { id: 'fld"1', name: '중복 ID', icon: '📁', order: 1 },
+            { id: 'bad_blank', name: '   ' },
+          ],
+          notes: [
+            {
+              id: 'n1',
+              title: 'Folder Note',
+              folderId: 'fld"1',
+              blocks: [{ id: 'b1', type: 'paragraph', text: 'hello' }],
+            },
+          ],
+          images: [],
+        };
+        const res = validateBackupPayload(dirtyWithFolders);
+        assert(res.folders.length === 1, `Expected 1 valid folder, got ${res.folders.length}`);
+        assert(res.skippedFolders === 2, `Expected 2 skipped folders, got ${res.skippedFolders}`);
+        assert(res.folders[0].name === '업무 폴더', 'Folder name should be trimmed');
+        assert(
+          res.notes[0].folderId === res.folders[0].id,
+          'notes[].folderId and folders[].id must map deterministically'
+        );
+
+        const manifestRes = validateFolderNotesManifest(dirtyWithFolders);
+        assert(manifestRes.folders.length === 1 && manifestRes.notes[0].folderId === manifestRes.folders[0].id, 'Manifest folders validation failed');
+
+        // Legacy v1 backup without folders or folderId
+        const legacy = validateBackupPayload({
+          app: 'LiteMemo',
+          version: 1,
+          notes: [{ id: 'n_old', title: 'Old', blocks: [{ id: 'b1', type: 'paragraph', text: 'ok' }] }],
+          images: [],
+        });
+        assert(Array.isArray(legacy.folders) && legacy.folders.length === 0, 'Legacy backup must yield empty folders array');
+        assert(legacy.notes[0].folderId === null, 'Legacy note must default folderId to null');
+
+        assertThrows(
+          () => validateBackupPayload({ app: 'LiteMemo', version: 1, folders: 'not-array', notes: [] }),
+          'Non-array folders must throw'
+        );
       });
       const summary = failed === 0 ? 'ALL_SECURITY_TESTS_PASSED' : `SECURITY_TESTS_FAILED (${failed})`;
       lines.push('');

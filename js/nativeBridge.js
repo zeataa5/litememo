@@ -324,29 +324,54 @@ export function bindNativeBackButton(tryCloseTopOverlay, onToast, onBeforeExit) 
 }
 
 /**
- * Synchronizes native Capacitor Keyboard show/hide events with `--kb-offset`.
+ * Forwards native Capacitor Keyboard show/hide lifecycle events to a single
+ * viewport coordinator instead of mutating CSS variables directly.
+ *
+ * @param {{ onShow?: (keyboardHeight: number) => void, onHide?: () => void }} [handlers]
  */
-export function bindNativeKeyboardSync() {
+export function bindNativeKeyboardSync({ onShow, onHide } = {}) {
   const cap = getCap();
   const Keyboard = cap?.Plugins?.Keyboard;
   if (!isCapacitorNative(cap) || typeof Keyboard?.addListener !== 'function') {
+    return null;
+  }
+
+  const handleShow = (info) => {
+    const h = Number(info?.keyboardHeight) || 0;
+    onShow?.(h);
+  };
+  const handleHide = () => {
+    onHide?.();
+  };
+
+  const listeners = [
+    Keyboard.addListener('keyboardWillShow', handleShow),
+    Keyboard.addListener('keyboardDidShow', handleShow),
+    Keyboard.addListener('keyboardWillHide', handleHide),
+    Keyboard.addListener('keyboardDidHide', handleHide),
+  ];
+
+  return () => {
+    for (const handlePromise of listeners) {
+      Promise.resolve(handlePromise)
+        .then((handle) => handle?.remove?.())
+        .catch(() => {});
+    }
+  };
+}
+
+/**
+ * Best-effort dismisses the native software keyboard on Capacitor devices.
+ */
+export async function hideNativeKeyboard() {
+  const cap = getCap();
+  const Keyboard = cap?.Plugins?.Keyboard;
+  if (!isCapacitorNative(cap) || typeof Keyboard?.hide !== 'function') {
     return;
   }
-  const root = document.documentElement;
-  Keyboard.addListener('keyboardWillShow', (info) => {
-    const h = Number(info?.keyboardHeight) || 0;
-    if (h > 0) {
-      document.body.classList.add('keyboard-open');
-      // Only set offset if visualViewport didn't already shrink the layout viewport
-      const vv = window.visualViewport;
-      const vvOffset = vv ? Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop))) : 0;
-      if (vvOffset < 40) {
-        root.style.setProperty('--kb-offset', `${Math.round(h)}px`);
-      }
-    }
-  });
-  Keyboard.addListener('keyboardWillHide', () => {
-    document.body.classList.remove('keyboard-open');
-    root.style.setProperty('--kb-offset', '0px');
-  });
+  try {
+    await Keyboard.hide();
+  } catch {
+    /* ignore hide errors */
+  }
 }

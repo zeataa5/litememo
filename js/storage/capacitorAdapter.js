@@ -18,7 +18,7 @@
  * image bytes into JS memory.
  */
 
-import { sortNoteRecords, toImageMeta } from './adapter.js';
+import { sortFolderRecords, sortNoteRecords, toImageMeta } from './adapter.js';
 
 const DEFAULT_DB_NAME = 'litememo';
 const IMAGE_DIR = 'litememo_images';
@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS notes (
   title TEXT NOT NULL DEFAULT '',
   icon TEXT NOT NULL DEFAULT '📝',
   cover TEXT NOT NULL DEFAULT '',
+  folder_id TEXT DEFAULT NULL,
   tags_json TEXT NOT NULL DEFAULT '[]',
   pinned INTEGER NOT NULL DEFAULT 0,
   trashed INTEGER NOT NULL DEFAULT 0,
@@ -40,6 +41,16 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_notes_trashed ON notes(trashed);
+
+CREATE TABLE IF NOT EXISTS folders (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  icon TEXT NOT NULL DEFAULT '📁',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_folders_order ON folders(sort_order ASC, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS image_meta (
   id TEXT PRIMARY KEY NOT NULL,
@@ -118,6 +129,7 @@ function rowToNote(row) {
     title: row.title || '',
     icon: row.icon || '📝',
     cover: row.cover || '',
+    folderId: typeof row.folder_id === 'string' && row.folder_id.trim() ? row.folder_id : null,
     tags: safeParseJsonArray(row.tags_json),
     pinned: Boolean(row.pinned),
     trashed: Boolean(row.trashed),
@@ -128,17 +140,43 @@ function rowToNote(row) {
 }
 
 function noteToParams(note) {
+  const folderId =
+    typeof note.folderId === 'string' && note.folderId.trim() ? note.folderId.trim() : null;
   return [
     String(note.id),
     typeof note.title === 'string' ? note.title : '',
     typeof note.icon === 'string' ? note.icon : '📝',
     typeof note.cover === 'string' ? note.cover : '',
+    folderId,
     JSON.stringify(Array.isArray(note.tags) ? note.tags : []),
     note.pinned ? 1 : 0,
     note.trashed ? 1 : 0,
     JSON.stringify(Array.isArray(note.blocks) ? note.blocks : []),
     Number(note.createdAt) || Date.now(),
     Number(note.updatedAt) || Date.now(),
+  ];
+}
+
+function rowToFolder(row) {
+  return {
+    id: row.id,
+    name: row.name || '',
+    icon: row.icon || '📁',
+    order: Number(row.sort_order) || 0,
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
+
+function folderToParams(folder) {
+  const now = Date.now();
+  return [
+    String(folder.id),
+    typeof folder.name === 'string' ? folder.name : '',
+    typeof folder.icon === 'string' && folder.icon.trim() ? folder.icon.trim() : '📁',
+    Number.isFinite(Number(folder.order)) ? Math.max(0, Math.floor(Number(folder.order))) : 0,
+    Number(folder.createdAt) || now,
+    Number(folder.updatedAt) || now,
   ];
 }
 
@@ -161,8 +199,14 @@ function rowToImageEntry(row) {
 
 const UPSERT_NOTE_SQL = `
 INSERT OR REPLACE INTO notes
-  (id, title, icon, cover, tags_json, pinned, trashed, blocks_json, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  (id, title, icon, cover, folder_id, tags_json, pinned, trashed, blocks_json, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+
+const UPSERT_FOLDER_SQL = `
+INSERT OR REPLACE INTO folders
+  (id, name, icon, sort_order, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
 `;
 
 const UPSERT_IMAGE_META_SQL = `
@@ -256,6 +300,24 @@ export class CapacitorStorageAdapter {
     await this._sqlite.execute({
       database: this.dbName,
       statements: SCHEMA_SQL,
+    });
+
+    // Idempotent upgrade migration for existing native SQLite databases lacking `folder_id`
+    const tableInfo = await this._sqlite.query({
+      database: this.dbName,
+      statement: 'PRAGMA table_info(notes)',
+      values: [],
+    });
+    const hasFolderId = (tableInfo?.values || []).some((col) => col?.name === 'folder_id');
+    if (!hasFolderId) {
+      await this._sqlite.execute({
+        database: this.dbName,
+        statements: 'ALTER TABLE notes ADD COLUMN folder_id TEXT DEFAULT NULL;',
+      });
+    }
+    await this._sqlite.execute({
+      database: this.dbName,
+      statements: 'CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(folder_id);',
     });
   }
 
@@ -355,6 +417,42 @@ export class CapacitorStorageAdapter {
       this._imageEntryCache?.delete(row.id);
       this._urlCache.delete(row.id);
     }
+  }
+
+  /* ==================== FOLDERS ==================== */
+
+  async getAllFolders() {
+    await this.init();
+    const res = await this._sqlite.query({
+      database: this.dbName,
+      statement: 'SELECT * FROM folders ORDER BY sort_order ASC, created_at ASC',
+      values: [],
+    });
+    return sortFolderRecords((res?.values || []).map(rowToFolder));
+  }
+
+  async saveFolder(folder) {
+    await this.init();
+    await this._sqlite.run({
+      database: this.dbName,
+      statement: UPSERT_FOLDER_SQL,
+      values: folderToParams(folder),
+      transaction: true,
+    });
+    return folder;
+  }
+
+  async deleteFolder(folderId) {
+    await this.init();
+    const id = String(folderId);
+    await this._sqlite.executeSet({
+      database: this.dbName,
+      set: [
+        { statement: 'DELETE FROM folders WHERE id = ?', values: [id] },
+        { statement: 'UPDATE notes SET folder_id = NULL WHERE folder_id = ?', values: [id] },
+      ],
+      transaction: true,
+    });
   }
 
   /* ==================== IMAGES ==================== */
@@ -502,7 +600,7 @@ export class CapacitorStorageAdapter {
     return results;
   }
 
-  async importData(notes, images, mode = 'merge') {
+  async importData(notes, images, mode = 'merge', folders = []) {
     await this.init();
     const oldCache = await this._ensureImageCache();
     const oldPaths =
@@ -528,6 +626,11 @@ export class CapacitorStorageAdapter {
     if (mode === 'replace') {
       set.push({ statement: 'DELETE FROM notes', values: [] });
       set.push({ statement: 'DELETE FROM image_meta', values: [] });
+      set.push({ statement: 'DELETE FROM folders', values: [] });
+    }
+
+    for (const folder of folders || []) {
+      set.push({ statement: UPSERT_FOLDER_SQL, values: folderToParams(folder) });
     }
 
     for (const note of notes) {

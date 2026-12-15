@@ -58,6 +58,32 @@
         <button id="sortNotesBtn" type="button" class="sort-toggle-btn" title="정렬 기준 변경" aria-label="정렬 기준 변경">수정순</button>
       </div>
 
+      <!-- Folders Section (1-level folders) -->
+      <section id="foldersSection" class="sidebar-folders" aria-label="폴더">
+        <div class="sidebar-section-head">
+          <button
+            id="foldersCollapseBtn"
+            type="button"
+            class="sidebar-section-toggle"
+            aria-expanded="true"
+            aria-controls="folderList"
+          >
+            <span class="section-chevron" aria-hidden="true">▾</span>
+            <span>폴더</span>
+          </button>
+          <button
+            id="addFolderBtn"
+            type="button"
+            class="sidebar-section-add-btn"
+            title="새 폴더 만들기"
+            aria-label="새 폴더 만들기"
+          >
+            + 새 폴더
+          </button>
+        </div>
+        <div id="folderList" class="folder-list" role="list"></div>
+      </section>
+
       <!-- Tag Filter Chips -->
       <div id="tagFilterBar" class="tag-filter-bar" role="tablist" aria-label="태그 필터"></div>
 
@@ -135,6 +161,7 @@
             </button>
             <div id="moreMenuPopover" class="popover-menu" hidden>
               <button id="openTemplateMenuBtn" type="button" class="popover-item">템플릿으로 새 메모</button>
+              <button id="moveFolderMenuBtn" type="button" class="popover-item">폴더 이동</button>
               <button id="copyTextBtn" type="button" class="popover-item">본문 텍스트 복사</button>
               <button id="shareTextBtn" type="button" class="popover-item">텍스트 공유</button>
               <button id="exportMdBtn" type="button" class="popover-item">Markdown (.md) 내보내기</button>
@@ -178,6 +205,11 @@
             </div>
             <button id="coverCycleBtn" type="button" class="subtle-page-btn" title="커버 색상 변경">
               커버 변경
+            </button>
+            <button id="pageFolderBtn" type="button" class="subtle-page-btn page-folder-btn" title="폴더 변경" aria-label="폴더 변경">
+              <span id="pageFolderIcon" aria-hidden="true">📄</span>
+              <span id="pageFolderName">미분류</span>
+              <span class="folder-caret" aria-hidden="true">▾</span>
             </button>
           </div>
 
@@ -322,6 +354,9 @@
         <input id="albumFileInput" type="file" accept="image/*" multiple hidden />
         <input id="cameraFileInput" type="file" accept="image/*" capture="environment" hidden />
       </div>
+
+      <!-- Toast Notification -->
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
     </div>
   </div>
 
@@ -396,8 +431,39 @@
     </div>
   </div>
 
-  <!-- Toast Notification -->
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <!-- Create / Edit Folder Modal -->
+  <div id="folderFormModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="folderFormTitle">
+      <h2 id="folderFormTitle" class="modal-title">새 폴더</h2>
+      <div id="folderIconGrid" class="folder-icon-grid" role="radiogroup" aria-label="폴더 아이콘"></div>
+      <input
+        id="folderNameInput"
+        type="text"
+        class="modal-input"
+        placeholder="폴더 이름 (예: 업무, 아이디어)"
+        maxlength="40"
+        autocomplete="off"
+      />
+      <p id="folderFormError" class="modal-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button id="folderFormSubmitBtn" type="button" class="modal-btn primary">만들기</button>
+        <button id="folderFormDeleteBtn" type="button" class="modal-btn danger" hidden>폴더 삭제</button>
+        <button id="folderFormCancelBtn" type="button" class="modal-btn ghost">취소</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pick Folder for Note Modal -->
+  <div id="folderPickerModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="folderPickerTitle">
+      <h2 id="folderPickerTitle" class="modal-title">폴더 이동</h2>
+      <div id="folderPickerList" class="folder-picker-list" role="listbox" aria-label="폴더 목록"></div>
+      <div class="modal-actions">
+        <button id="folderPickerNewBtn" type="button" class="modal-btn primary">+ 새 폴더 만들어서 이동</button>
+        <button id="folderPickerCancelBtn" type="button" class="modal-btn ghost">닫기</button>
+      </div>
+    </div>
+  </div>
 
   <script type="module" src="./js/app.js"></script>
 </body>

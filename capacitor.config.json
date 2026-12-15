@@ -10,7 +10,7 @@
     "Keyboard": {
       "resize": "native",
       "style": "DEFAULT",
-      "resizeOnFullScreen": true
+      "resizeOnFullScreen": false
     },
     "CapacitorSQLite": {
       "iosDatabaseLocation": "Library/CapacitorDatabase",
