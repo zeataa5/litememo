@@ -42,6 +42,8 @@
       validateBackupPayload,
       validateFolderNotesManifest,
     } from '../js/backupValidator.js';
+    import { setStorageAdapter, initStorage, importBackupJSON } from '../js/db.js';
+    import { createIndexedDbAdapter } from '../js/storage/indexedDbAdapter.js';
 
     const lines = [];
     let passed = 0;
@@ -398,6 +400,46 @@
           () => validateBackupPayload({ app: 'LiteMemo', version: 1, folders: 'not-array', notes: [] }),
           'Non-array folders must throw'
         );
+      });
+
+      // Merge restore must not overwrite local images used by kept local notes
+      await runTest('Merge restore: colliding backup image id is remapped, kept local image untouched', async () => {
+        const dbName = 'LiteMemoSelfTest_' + Date.now();
+        const adapter = createIndexedDbAdapter({ dbName });
+        setStorageAdapter(adapter);
+        await initStorage();
+        const bytesOf = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const localPng = new Blob([bytesOf(VALID_PNG_B64)], { type: 'image/png' });
+        const mkNote = (id, imageId, updatedAt) => ({
+          id, title: id, icon: '📝', cover: '', folderId: null, createdAt: 1, updatedAt, deletedAt: null,
+          blocks: [{ id: 'b_' + id, type: 'image', text: '', imageId, caption: '', meta: {} }],
+        });
+        await adapter.saveImage({ id: 'img_shared', noteId: 'keptNote', mimeType: 'image/png', originalSize: 1, compressedSize: localPng.size, width: 1, height: 1, fileName: 'LOCAL', createdAt: 1, blob: localPng });
+        await adapter.saveNote(mkNote('keptNote', 'img_shared', 9999999999999));
+        const backupDataUrl = 'data:image/png;base64,' + VALID_PNG_B64;
+        const payload = {
+          app: 'LiteMemo', version: 1,
+          notes: [mkNote('importedNote', 'img_shared', 5)],
+          images: [{ id: 'img_shared', noteId: 'importedNote', dataUrl: backupDataUrl, fileName: 'BACKUP', width: 1, height: 1 }],
+        };
+        const localBefore = await adapter.getImage('img_shared');
+        const sizeBefore = localBefore.blob.size;
+        await importBackupJSON(payload, 'merge');
+        const localAfter = await adapter.getImage('img_shared');
+        assert(localAfter && localAfter.fileName === 'LOCAL', 'Local image metadata must stay unchanged');
+        assert(localAfter.blob.size === sizeBefore, 'Local image blob must stay unchanged');
+        const kept = await adapter.getNote('keptNote');
+        assert(kept.blocks[0].imageId === 'img_shared', 'Kept local note must still reference its image');
+        const imp = await adapter.getNote('importedNote');
+        const newId = imp.blocks[0].imageId;
+        assert(newId !== 'img_shared' && /^[a-zA-Z0-9_-]{1,128}$/.test(newId), 'Imported note must reference a new safe image id');
+        const own = await adapter.getImage(newId);
+        assert(own && own.fileName === 'BACKUP', 'Imported note must resolve to its own (backup) image');
+        // Replace mode must keep original ids untouched
+        await importBackupJSON(payload, 'replace');
+        const rep = await adapter.getNote('importedNote');
+        assert(rep.blocks[0].imageId === 'img_shared', 'Replace mode must not remap image ids');
+        indexedDB.deleteDatabase(dbName);
       });
       const summary = failed === 0 ? 'ALL_SECURITY_TESTS_PASSED' : `SECURITY_TESTS_FAILED (${failed})`;
       lines.push('');

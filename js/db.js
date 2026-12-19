@@ -8,7 +8,7 @@
 
 import { assertStorageAdapter } from './storage/adapter.js';
 import { createDefaultStorageAdapter } from './storage/index.js';
-import { validateBackupPayload } from './backupValidator.js';
+import { validateBackupPayload, remapCollidingImagesForMerge } from './backupValidator.js';
 
 let activeAdapter = createDefaultStorageAdapter();
 
@@ -245,6 +245,24 @@ export async function exportBackupJSON() {
 }
 
 /**
+ * Merge mode only: keeps backup images from overwriting local images used by kept local notes
+ * (colliding backup images are imported under a new id). Replace mode is untouched.
+ */
+async function protectLocalImagesOnMerge(notes, images, mode) {
+  if (mode !== 'merge' || !images.length) return { notes, images };
+  const [localNotes, localMetas] = await Promise.all([
+    activeAdapter.getAllNotes(),
+    activeAdapter.listImageMeta(),
+  ]);
+  return remapCollidingImagesForMerge(
+    notes,
+    images,
+    localNotes,
+    localMetas.map((m) => m.id)
+  );
+}
+
+/**
  * Validates, sanitizes, and restores notes, folders, and images from a parsed JSON backup.
  * mode: 'merge' (default) keeps existing notes and overwrites matching IDs,
  *       'replace' clears existing data first.
@@ -256,7 +274,8 @@ export async function importBackupJSON(payload, mode = 'merge') {
 
   const { notes, folders, images, skippedNotes, skippedFolders, skippedImages } =
     validateBackupPayload(payload);
-  await activeAdapter.importData(notes, images, mode, folders);
+  const safe = await protectLocalImagesOnMerge(notes, images, mode);
+  await activeAdapter.importData(safe.notes, safe.images, mode, folders);
 
   return {
     notesCount: notes.length,
@@ -275,7 +294,8 @@ export async function importFolderBackupData(notes, images, mode = 'merge', fold
   if (mode !== 'merge' && mode !== 'replace') {
     throw new Error('지원하지 않는 복원 모드입니다.');
   }
-  await activeAdapter.importData(notes, images, mode, folders);
+  const safe = await protectLocalImagesOnMerge(notes, images, mode);
+  await activeAdapter.importData(safe.notes, safe.images, mode, folders);
   return {
     notesCount: notes.length,
     foldersCount: folders.length,

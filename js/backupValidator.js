@@ -442,3 +442,76 @@ export function validateFolderNotesManifest(payload) {
     skippedImages,
   };
 }
+
+function collectImageBlockIds(notes) {
+  const ids = new Set();
+  for (const note of notes || []) {
+    if (!Array.isArray(note?.blocks)) continue;
+    for (const block of note.blocks) {
+      if (block?.type === 'image' && typeof block.imageId === 'string' && block.imageId) {
+        ids.add(block.imageId);
+      }
+    }
+  }
+  return ids;
+}
+
+function newRemappedImageId(taken) {
+  for (let i = 0; i < 20; i++) {
+    const rand =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID().slice(0, 8)
+        : Math.random().toString(36).slice(2, 10);
+    const id = sanitizeSafeId(`img_${rand}`, 'img', i);
+    if (!taken.has(id)) return id;
+  }
+  return sanitizeSafeId(`img_${Date.now().toString(36)}_${taken.size}`, 'img');
+}
+
+/**
+ * Merge-restore protection: a backup image whose id collides with a local image that a
+ * kept (non-imported) local note references must never overwrite that local image.
+ * Colliding backup images get a fresh id and the imported notes' image blocks are
+ * rewritten to it, so imported notes keep their own picture. Pure; inputs are not mutated.
+ *
+ * @param {Array} notesToImport notes that will be written (replace same-id local notes)
+ * @param {Array} images backup image records about to be written
+ * @param {Array} localNotes all notes currently stored locally
+ * @param {Iterable<string>} localImageIds ids of images currently stored locally
+ * @returns {{ notes: Array, images: Array, remapped: Map<string, string> }}
+ */
+export function remapCollidingImagesForMerge(notesToImport, images, localNotes, localImageIds) {
+  const importNoteIds = new Set((notesToImport || []).map((n) => n.id));
+  const protectedIds = collectImageBlockIds(
+    (localNotes || []).filter((n) => !importNoteIds.has(n.id))
+  );
+  const localIds = new Set(localImageIds || []);
+  const taken = new Set([...localIds, ...(images || []).map((img) => img.id)]);
+  const remapped = new Map();
+  for (const img of images || []) {
+    if (protectedIds.has(img.id) && localIds.has(img.id) && !remapped.has(img.id)) {
+      const newId = newRemappedImageId(taken);
+      taken.add(newId);
+      remapped.set(img.id, newId);
+    }
+  }
+  if (remapped.size === 0) {
+    return { notes: notesToImport, images, remapped };
+  }
+  const outNotes = (notesToImport || []).map((note) => {
+    if (!Array.isArray(note?.blocks)) return note;
+    let changed = false;
+    const blocks = note.blocks.map((block) => {
+      if (block?.type === 'image' && remapped.has(block.imageId)) {
+        changed = true;
+        return { ...block, imageId: remapped.get(block.imageId) };
+      }
+      return block;
+    });
+    return changed ? { ...note, blocks } : note;
+  });
+  const outImages = images.map((img) =>
+    remapped.has(img.id) ? { ...img, id: remapped.get(img.id) } : img
+  );
+  return { notes: outNotes, images: outImages, remapped };
+}
