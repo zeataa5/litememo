@@ -73,6 +73,22 @@ export function sanitizeSafeId(raw, fallbackPrefix = 'id', index = 0) {
 }
 
 /**
+ * On-disk file name segment for an image id (native Capacitor storage). Single source of truth
+ * for the rule: non [A-Za-z0-9_-] chars become '_', truncated to 96 chars.
+ */
+export function imageFileSegment(id) {
+  return String(id || 'img').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+}
+
+/**
+ * Case-insensitive collision key for an image's on-disk file (iOS file systems are case-insensitive).
+ * Two image ids with the same key may map to the same file.
+ */
+export function imagePathKey(id) {
+  return imageFileSegment(id).toLowerCase();
+}
+
+/**
  * Safely escapes a value for use inside a CSS attribute selector (`[attr="..."]`).
  */
 export function escapeCssAttrValue(value) {

@@ -6,7 +6,7 @@
  * types, oversized fields, external fetch URLs, or non-image MIME payloads.
  */
 
-import { detectImageMimeFromBytes, sanitizeSafeId } from './security.js';
+import { detectImageMimeFromBytes, imagePathKey, sanitizeSafeId } from './security.js';
 
 const SUPPORTED_BACKUP_VERSION = 1;
 const MAX_NOTES = 10000;
@@ -456,16 +456,16 @@ function collectImageBlockIds(notes) {
   return ids;
 }
 
-function newRemappedImageId(taken) {
+function newRemappedImageId(takenKeys) {
   for (let i = 0; i < 20; i++) {
     const rand =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID().slice(0, 8)
         : Math.random().toString(36).slice(2, 10);
-    const id = sanitizeSafeId(`img_${rand}`, 'img', i);
-    if (!taken.has(id)) return id;
+    const id = `img_${rand}`.toLowerCase();
+    if (!takenKeys.has(imagePathKey(id))) return id;
   }
-  return sanitizeSafeId(`img_${Date.now().toString(36)}_${taken.size}`, 'img');
+  return `img_${Date.now().toString(36)}_${takenKeys.size}`;
 }
 
 /**
@@ -485,13 +485,22 @@ export function remapCollidingImagesForMerge(notesToImport, images, localNotes, 
   const protectedIds = collectImageBlockIds(
     (localNotes || []).filter((n) => !importNoteIds.has(n.id))
   );
-  const localIds = new Set(localImageIds || []);
-  const taken = new Set([...localIds, ...(images || []).map((img) => img.id)]);
+  // Compare by on-disk path key (case-insensitive, 96-char truncated), not just exact id.
+  const protectedKeys = new Set([...protectedIds].map(imagePathKey));
+  const localKeys = new Set([...(localImageIds || [])].map(imagePathKey));
+  const takenKeys = new Set([
+    ...localKeys,
+    ...[...protectedKeys],
+    ...(images || []).map((img) => imagePathKey(img.id)),
+  ]);
   const remapped = new Map();
   for (const img of images || []) {
-    if (protectedIds.has(img.id) && localIds.has(img.id) && !remapped.has(img.id)) {
-      const newId = newRemappedImageId(taken);
-      taken.add(newId);
+    const key = imagePathKey(img.id);
+    // Exact id of a kept note's image that is missing locally: restoring it overwrites nothing.
+    const restoresMissing = protectedIds.has(img.id) && !localKeys.has(key);
+    if (protectedKeys.has(key) && !restoresMissing && !remapped.has(img.id)) {
+      const newId = newRemappedImageId(takenKeys);
+      takenKeys.add(imagePathKey(newId));
       remapped.set(img.id, newId);
     }
   }

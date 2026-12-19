@@ -23,6 +23,7 @@
       ENCRYPTED_BACKUP_FORMAT,
       PBKDF2_ITERATIONS,
       sanitizeSafeId,
+      imagePathKey,
       escapeCssAttrValue,
       sanitizeFileName,
       detectImageMimeFromBytes,
@@ -41,6 +42,7 @@
       sanitizeNote,
       validateBackupPayload,
       validateFolderNotesManifest,
+      remapCollidingImagesForMerge,
     } from '../js/backupValidator.js';
     import { setStorageAdapter, initStorage, importBackupJSON } from '../js/db.js';
     import { createIndexedDbAdapter } from '../js/storage/indexedDbAdapter.js';
@@ -403,43 +405,76 @@
       });
 
       // Merge restore must not overwrite local images used by kept local notes
-      await runTest('Merge restore: colliding backup image id is remapped, kept local image untouched', async () => {
-        const dbName = 'LiteMemoSelfTest_' + Date.now();
+      const makePng = async (r, g, bl) => {
+        const c = document.createElement('canvas');
+        c.width = 3; c.height = 2;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = `rgb(${r},${g},${bl})`;
+        ctx.fillRect(0, 0, 3, 2);
+        const blob = await new Promise((res) => c.toBlob(res, 'image/png'));
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let bin = '';
+        for (const x of bytes) bin += String.fromCharCode(x);
+        return { blob, bytes, dataUrl: 'data:image/png;base64,' + btoa(bin) };
+      };
+      const sameBytes = async (blob, bytes) => {
+        const got = new Uint8Array(await blob.arrayBuffer());
+        return got.length === bytes.length && got.every((v, i) => v === bytes[i]);
+      };
+      const runCollisionCase = async (localId, backupId, label) => {
+        const dbName = 'LiteMemoSelfTest_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
         const adapter = createIndexedDbAdapter({ dbName });
-        setStorageAdapter(adapter);
-        await initStorage();
-        const bytesOf = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-        const localPng = new Blob([bytesOf(VALID_PNG_B64)], { type: 'image/png' });
-        const mkNote = (id, imageId, updatedAt) => ({
-          id, title: id, icon: '📝', cover: '', folderId: null, createdAt: 1, updatedAt, deletedAt: null,
-          blocks: [{ id: 'b_' + id, type: 'image', text: '', imageId, caption: '', meta: {} }],
-        });
-        await adapter.saveImage({ id: 'img_shared', noteId: 'keptNote', mimeType: 'image/png', originalSize: 1, compressedSize: localPng.size, width: 1, height: 1, fileName: 'LOCAL', createdAt: 1, blob: localPng });
-        await adapter.saveNote(mkNote('keptNote', 'img_shared', 9999999999999));
-        const backupDataUrl = 'data:image/png;base64,' + VALID_PNG_B64;
-        const payload = {
-          app: 'LiteMemo', version: 1,
-          notes: [mkNote('importedNote', 'img_shared', 5)],
-          images: [{ id: 'img_shared', noteId: 'importedNote', dataUrl: backupDataUrl, fileName: 'BACKUP', width: 1, height: 1 }],
-        };
-        const localBefore = await adapter.getImage('img_shared');
-        const sizeBefore = localBefore.blob.size;
-        await importBackupJSON(payload, 'merge');
-        const localAfter = await adapter.getImage('img_shared');
-        assert(localAfter && localAfter.fileName === 'LOCAL', 'Local image metadata must stay unchanged');
-        assert(localAfter.blob.size === sizeBefore, 'Local image blob must stay unchanged');
-        const kept = await adapter.getNote('keptNote');
-        assert(kept.blocks[0].imageId === 'img_shared', 'Kept local note must still reference its image');
-        const imp = await adapter.getNote('importedNote');
-        const newId = imp.blocks[0].imageId;
-        assert(newId !== 'img_shared' && /^[a-zA-Z0-9_-]{1,128}$/.test(newId), 'Imported note must reference a new safe image id');
-        const own = await adapter.getImage(newId);
-        assert(own && own.fileName === 'BACKUP', 'Imported note must resolve to its own (backup) image');
-        // Replace mode must keep original ids untouched
-        await importBackupJSON(payload, 'replace');
-        const rep = await adapter.getNote('importedNote');
-        assert(rep.blocks[0].imageId === 'img_shared', 'Replace mode must not remap image ids');
-        indexedDB.deleteDatabase(dbName);
+        try {
+          setStorageAdapter(adapter);
+          await initStorage();
+          const localPng = await makePng(200, 10, 10);
+          const backupPng = await makePng(10, 10, 200);
+          assert(!(await sameBytes(backupPng.blob, localPng.bytes)), 'Test images must differ');
+          const mkNote = (id, imageId, updatedAt) => ({
+            id, title: id, icon: '📝', cover: '', folderId: null, createdAt: 1, updatedAt, deletedAt: null,
+            blocks: [{ id: 'b_' + id, type: 'image', text: '', imageId, caption: '', meta: {} }],
+          });
+          await adapter.saveImage({ id: localId, noteId: 'keptNote', mimeType: 'image/png', originalSize: 1, compressedSize: localPng.blob.size, width: 3, height: 2, fileName: 'LOCAL', createdAt: 1, blob: localPng.blob });
+          await adapter.saveNote(mkNote('keptNote', localId, 9999999999999));
+          const payload = {
+            app: 'LiteMemo', version: 1,
+            notes: [mkNote('importedNote', backupId, 5)],
+            images: [{ id: backupId, noteId: 'importedNote', dataUrl: backupPng.dataUrl, fileName: 'BACKUP', width: 3, height: 2 }],
+          };
+          await importBackupJSON(payload, 'merge');
+          const localAfter = await adapter.getImage(localId);
+          assert(localAfter && localAfter.fileName === 'LOCAL', label + ': local image metadata must stay unchanged');
+          assert(await sameBytes(localAfter.blob, localPng.bytes), label + ': local image bytes must stay identical');
+          const kept = await adapter.getNote('keptNote');
+          assert(kept.blocks[0].imageId === localId, label + ': kept note must still reference its image');
+          const imp = await adapter.getNote('importedNote');
+          const newId = imp.blocks[0].imageId;
+          assert(newId !== backupId && /^[a-zA-Z0-9_-]{1,128}$/.test(newId), label + ': imported note must reference a new safe id');
+          assert(imagePathKey(newId) !== imagePathKey(localId), label + ': new id must not share a path key with the local id');
+          const own = await adapter.getImage(newId);
+          assert(own && own.fileName === 'BACKUP' && (await sameBytes(own.blob, backupPng.bytes)), label + ': imported note must resolve to its own backup image bytes');
+          // Replace mode must keep original ids untouched
+          await importBackupJSON(payload, 'replace');
+          const rep = await adapter.getNote('importedNote');
+          assert(rep.blocks[0].imageId === backupId, label + ': replace mode must not remap image ids');
+        } finally {
+          try { adapter.db?.close?.(); } catch { /* ignore */ }
+          indexedDB.deleteDatabase(dbName);
+        }
+      };
+      await runTest('Merge restore: exact-id collision is remapped, kept local image byte-identical', () =>
+        runCollisionCase('img_shared', 'img_shared', 'exact'));
+      await runTest('Merge restore: case-only id collision (iOS case-insensitive FS) is remapped', () =>
+        runCollisionCase('img_shared', 'IMG_SHARED', 'case'));
+      await runTest('Merge restore: 97+ char id sharing first 96 chars with kept local id is remapped', () =>
+        runCollisionCase('img_' + 'a'.repeat(100), 'img_' + 'a'.repeat(100) + 'X', 'long'));
+      await runTest('Merge restore: kept note image missing locally is not overwritten by case variant, exact id restores', async () => {
+        const kept = [{ id: 'k', blocks: [{ type: 'image', imageId: 'img_gone' }] }];
+        const img = (id) => ({ id });
+        const r1 = remapCollidingImagesForMerge([], [img('img_gone')], kept, []);
+        assert(r1.images[0].id === 'img_gone', 'Exact id of a missing kept image may be restored');
+        const r2 = remapCollidingImagesForMerge([], [img('IMG_GONE')], kept, []);
+        assert(r2.images[0].id !== 'IMG_GONE', 'Case variant of a kept note image id must be remapped');
       });
       const summary = failed === 0 ? 'ALL_SECURITY_TESTS_PASSED' : `SECURITY_TESTS_FAILED (${failed})`;
       lines.push('');

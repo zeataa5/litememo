@@ -18,6 +18,7 @@
  * image bytes into JS memory.
  */
 
+import { imageFileSegment } from '../security.js';
 import { sortFolderRecords, sortNoteRecords, toImageMeta } from './adapter.js';
 
 const DEFAULT_DB_NAME = 'litememo';
@@ -82,7 +83,7 @@ function extFromMime(mimeType) {
 }
 
 function safeFileSegment(id) {
-  return String(id || 'img').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+  return imageFileSegment(id);
 }
 
 function buildImageFilePath(imageId, mimeType) {
