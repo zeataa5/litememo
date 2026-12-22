@@ -31,6 +31,8 @@
       isSvgOrMarkupFile,
       validateImageDimensions,
       assertBackupFileSize,
+      assertInputImageSize,
+      estimateBase64DecodedBytes,
       extractSafeUrls,
       supportsBackupEncryption,
       isEncryptedBackupEnvelope,
@@ -43,7 +45,10 @@
       validateBackupPayload,
       validateFolderNotesManifest,
       remapCollidingImagesForMerge,
+      decodeSafeImageDataUrl,
+      MAX_IMAGE_BYTES,
     } from '../js/backupValidator.js';
+    import { compressImageToWebP } from '../js/imageCompressor.js';
     import { setStorageAdapter, initStorage, importBackupJSON } from '../js/db.js';
     import { createIndexedDbAdapter } from '../js/storage/indexedDbAdapter.js';
 
@@ -475,6 +480,23 @@
         assert(r1.images[0].id === 'img_gone', 'Exact id of a missing kept image may be restored');
         const r2 = remapCollidingImagesForMerge([], [img('IMG_GONE')], kept, []);
         assert(r2.images[0].id !== 'IMG_GONE', 'Case variant of a kept note image id must be remapped');
+      });
+      await runTest('Pre-decode size guard: oversized rejected before decode, phone-size photo (12MB) passes', async () => {
+        const MB = 1024 * 1024;
+        assertInputImageSize(12 * MB); // typical phone JPEG must pass
+        assertInputImageSize(MAX_INPUT_IMAGE_BYTES);
+        assertThrows(() => assertInputImageSize(MAX_INPUT_IMAGE_BYTES + 1), 'raw input > 50MB');
+        assertThrows(() => assertInputImageSize(0), 'zero size');
+        assert(estimateBase64DecodedBytes(4) === 3, 'base64 estimate');
+        // compressImageToWebP must reject by File.size BEFORE decoding (fake huge object, never decoded)
+        const huge = { size: MAX_INPUT_IMAGE_BYTES + 1, type: 'image/jpeg' };
+        await assertRejects(() => compressImageToWebP(huge), 'oversized File.size');
+        // stored/backup cap (15MB) is stricter than raw input cap (50MB)
+        assert(MAX_IMAGE_BYTES === 15 * MB && MAX_IMAGE_BYTES < MAX_INPUT_IMAGE_BYTES, 'stored cap < raw input cap');
+        const bigUrl = 'data:image/png;base64,' + 'A'.repeat(Math.ceil(((MAX_IMAGE_BYTES + 4096) * 4) / 3));
+        assertThrows(() => decodeSafeImageDataUrl(bigUrl), 'oversized data URL');
+        const ok = decodeSafeImageDataUrl(`data:image/png;base64,${VALID_PNG_B64}`);
+        assert(ok.mimeType === 'image/png', 'valid small PNG passes');
       });
       const summary = failed === 0 ? 'ALL_SECURITY_TESTS_PASSED' : `SECURITY_TESTS_FAILED (${failed})`;
       lines.push('');

@@ -6,7 +6,12 @@
  */
 
 import { isCapacitorNative } from './storage/index.js';
-import { NATIVE_SHARE_CACHE_CLEANUP_MS, sanitizeFileName } from './security.js';
+import {
+  NATIVE_SHARE_CACHE_CLEANUP_MS,
+  assertInputImageSize,
+  estimateBase64DecodedBytes,
+  sanitizeFileName,
+} from './security.js';
 
 const NATIVE_TEMP_FILE_RE = /^(?:memo-lite-backup-.*\.json|memo-lite-share-.*)$/i;
 
@@ -108,12 +113,17 @@ async function photoResultToFile(photo, baseName) {
 
   if (photo.webPath) {
     const res = await fetch(photo.webPath);
+    // Pre-read guard: reject oversized originals via Content-Length before buffering.
+    const declaredLen = Number(res.headers?.get?.('content-length'));
+    if (Number.isFinite(declaredLen) && declaredLen > 0) assertInputImageSize(declaredLen);
     const blob = await res.blob();
+    assertInputImageSize(blob.size);
     const finalMime = blob.type && blob.type.startsWith('image/') ? blob.type : mime;
     return new File([blob], `${baseName}.${ext}`, { type: finalMime });
   }
 
   if (photo.base64String) {
+    assertInputImageSize(estimateBase64DecodedBytes(String(photo.base64String).length));
     const blob = base64ToBlob(photo.base64String, mime);
     return new File([blob], `${baseName}.${ext}`, { type: mime });
   }

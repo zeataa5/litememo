@@ -4,7 +4,7 @@
  */
 
 import {
-  MAX_INPUT_IMAGE_BYTES,
+  assertInputImageSize,
   detectImageMimeFromBlob,
   isSvgOrMarkupFile,
   validateImageDimensions,
@@ -54,12 +54,10 @@ function canvasToBlob(canvas, mimeType, quality) {
  * Returns { blob, mimeType, width, height, originalWidth, originalHeight, originalSize, compressedSize, savingsPercent, formatLabel }.
  */
 export async function compressImageToWebP(file, options = {}) {
-  if (!file || typeof file.size !== 'number' || file.size <= 0) {
+  if (!file || typeof file.size !== 'number') {
     throw new Error('유효한 이미지 파일이 아닙니다.');
   }
-  if (file.size > MAX_INPUT_IMAGE_BYTES) {
-    throw new Error('이미지 파일 크기가 허용 한도(50MB)를 초과합니다.');
-  }
+  assertInputImageSize(file.size); // pre-decode guard (before createImageBitmap / Image / canvas)
   if (
     String(file.type || '').toLowerCase() === 'image/svg+xml' ||
     (await isSvgOrMarkupFile(file))

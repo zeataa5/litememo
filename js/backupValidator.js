@@ -6,7 +6,12 @@
  * types, oversized fields, external fetch URLs, or non-image MIME payloads.
  */
 
-import { detectImageMimeFromBytes, imagePathKey, sanitizeSafeId } from './security.js';
+import {
+  detectImageMimeFromBytes,
+  estimateBase64DecodedBytes,
+  imagePathKey,
+  sanitizeSafeId,
+} from './security.js';
 
 const SUPPORTED_BACKUP_VERSION = 1;
 const MAX_NOTES = 10000;
@@ -229,6 +234,11 @@ export function sanitizeNote(raw) {
 export function decodeSafeImageDataUrl(dataUrl) {
   if (typeof dataUrl !== 'string') {
     throw new Error('이미지 데이터가 문자열이 아닙니다.');
+  }
+  // Pre-parse guard: reject oversized strings before trim()/regex/whitespace-strip copies.
+  // (Stored/backup per-image cap is MAX_IMAGE_BYTES; allow base64 + header slack.)
+  if (estimateBase64DecodedBytes(dataUrl.length) > MAX_IMAGE_BYTES + 1024) {
+    throw new Error('이미지 크기가 허용 한도(15MB)를 초과합니다.');
   }
   const match = DATA_URL_RE.exec(dataUrl.trim());
   if (!match) {

@@ -281,6 +281,32 @@ export function validateImageDimensions(width, height) {
 }
 
 /**
+ * Estimates decoded bytes of a base64 string from its character length alone
+ * (no decoding / no copy). Ignores whitespace-free assumption: callers that may
+ * hold whitespace get a safe over-estimate.
+ */
+export function estimateBase64DecodedBytes(base64Length) {
+  if (!Number.isFinite(base64Length) || base64Length <= 0) return 0;
+  return Math.floor((base64Length * 3) / 4);
+}
+
+/**
+ * Pre-decode size guard for raw (camera/album/file picker) image input.
+ * Uses MAX_INPUT_IMAGE_BYTES (50MB, generous for 6-12MB phone photos) —
+ * distinct from the stored/backup per-image cap (MAX_IMAGE_BYTES, 15MB).
+ * Must run BEFORE Image()/createImageBitmap()/canvas decoding.
+ */
+export function assertInputImageSize(sizeBytes) {
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    throw new Error('유효한 이미지 파일이 아닙니다.');
+  }
+  if (sizeBytes > MAX_INPUT_IMAGE_BYTES) {
+    const mb = Math.round(MAX_INPUT_IMAGE_BYTES / (1024 * 1024));
+    throw new Error(`이미지 파일 크기가 허용 한도(${mb}MB)를 초과합니다.`);
+  }
+}
+
+/**
  * Validates that a File/Blob exists, is non-empty, and does not exceed `maxBytes`
  * before reading it into memory.
  */
