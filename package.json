@@ -5,6 +5,7 @@
   "type": "module",
   "description": "메모 라이트 (Memo Lite) — 모바일 경량 노션 스타일 메모앱 (Web PWA + Capacitor Native)",
   "scripts": {
+    "test": "node scripts/run-tests.mjs",
     "web:prepare": "node scripts/prepare-web.mjs",
     "cap:configure": "node scripts/configure-native.mjs",
     "cap:sync": "npm run web:prepare && npx cap sync && npm run cap:configure",

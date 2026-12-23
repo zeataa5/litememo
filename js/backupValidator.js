@@ -19,6 +19,9 @@ const MAX_FOLDERS = 500;
 const MAX_BLOCKS_PER_NOTE = 5000;
 const MAX_IMAGES = 5000;
 export const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB decoded limit per image
+const MAX_IMAGE_BASE64_CHARS = Math.ceil(MAX_IMAGE_BYTES / 3) * 4;
+const MAX_IMAGE_DATA_URL_CHARS =
+  MAX_IMAGE_BASE64_CHARS + Math.ceil(MAX_IMAGE_BASE64_CHARS / 76) * 2 + 1024;
 
 export const ALLOWED_BLOCK_TYPES = new Set([
   'paragraph',
@@ -236,8 +239,8 @@ export function decodeSafeImageDataUrl(dataUrl) {
     throw new Error('이미지 데이터가 문자열이 아닙니다.');
   }
   // Pre-parse guard: reject oversized strings before trim()/regex/whitespace-strip copies.
-  // (Stored/backup per-image cap is MAX_IMAGE_BYTES; allow base64 + header slack.)
-  if (estimateBase64DecodedBytes(dataUrl.length) > MAX_IMAGE_BYTES + 1024) {
+  // (Stored/backup per-image cap is MAX_IMAGE_BYTES; allow base64 + 76-column CRLF wrapping + header slack.)
+  if (dataUrl.length > MAX_IMAGE_DATA_URL_CHARS) {
     throw new Error('이미지 크기가 허용 한도(15MB)를 초과합니다.');
   }
   const match = DATA_URL_RE.exec(dataUrl.trim());
@@ -252,7 +255,7 @@ export function decodeSafeImageDataUrl(dataUrl) {
   }
 
   const base64 = match[2].replace(/\s+/g, '');
-  const estimatedBytes = Math.floor((base64.length * 3) / 4);
+  const estimatedBytes = estimateBase64DecodedBytes(base64);
   if (estimatedBytes > MAX_IMAGE_BYTES) {
     throw new Error('이미지 크기가 허용 한도(15MB)를 초과합니다.');
   }

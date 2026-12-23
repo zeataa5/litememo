@@ -128,7 +128,9 @@
         );
 
         // Tampered ciphertext
-        const tamperedCipher = { ...envelope, ciphertext: 'AA' + envelope.ciphertext.slice(2) };
+        // Always swap in a different character so the tamper can never be a no-op.
+        const swapped = envelope.ciphertext[0] === 'A' ? 'B' : 'A';
+        const tamperedCipher = { ...envelope, ciphertext: swapped + envelope.ciphertext.slice(1) };
         await assertRejects(
           () => decryptBackupEnvelope(tamperedCipher, 'secret-pass-1234'),
           'Tampered ciphertext should fail'
@@ -498,6 +500,35 @@
         const ok = decodeSafeImageDataUrl(`data:image/png;base64,${VALID_PNG_B64}`);
         assert(ok.mimeType === 'image/png', 'valid small PNG passes');
       });
+      await runTest('Size guard: exact 50MB base64 (padded) passes, 1 byte over is rejected', async () => {
+        const chars = Math.ceil(MAX_INPUT_IMAGE_BYTES / 3) * 4;
+        const exact = 'A'.repeat(chars - 1) + '='; // 50MB % 3 == 2 -> one '='
+        assert(estimateBase64DecodedBytes(exact) === MAX_INPUT_IMAGE_BYTES, 'padded estimate must be exact');
+        assertInputImageSize(estimateBase64DecodedBytes(exact));
+        assertThrows(() => assertInputImageSize(estimateBase64DecodedBytes('A'.repeat(chars))), '50MB + 1B');
+        assert(estimateBase64DecodedBytes('QQ==') === 1, '== padding');
+        assert(estimateBase64DecodedBytes('QUI=') === 2, '= padding');
+        assert(estimateBase64DecodedBytes('QUJD') === 3, 'no padding');
+      });
+      await runTest('Data URL guard: exact 15MB base64 wrapped at 76 columns (CRLF/LF) decodes', async () => {
+        const chars = (MAX_IMAGE_BYTES / 3) * 4;
+        const head = 'iVBORw0KGgoA'; // PNG signature + 1 zero byte
+        const b64 = head + 'A'.repeat(chars - head.length);
+        const wrapped = b64.match(/.{1,76}/g);
+        for (const eol of ['\r\n', '\n']) {
+          const out = decodeSafeImageDataUrl('data:image/png;base64,' + wrapped.join(eol));
+          assert(out.blob.size === MAX_IMAGE_BYTES, `wrapped 15MB size mismatch: ${out.blob.size}`);
+        }
+      });
+      await runTest('Data URL guard: huge string with bogus prefix is rejected by length before the regex', async () => {
+        let message = '';
+        try {
+          decodeSafeImageDataUrl('not-a-data-url:' + 'A'.repeat(30 * 1024 * 1024));
+        } catch (err) {
+          message = err.message;
+        }
+        assert(message.includes('15MB'), `expected size guard message, got: ${message}`);
+      });
       const summary = failed === 0 ? 'ALL_SECURITY_TESTS_PASSED' : `SECURITY_TESTS_FAILED (${failed})`;
       lines.push('');
       lines.push(`Passed: ${passed}, Failed: ${failed}`);
@@ -506,12 +537,25 @@
       document.getElementById('output').textContent = lines.join('\n');
       document.title = failed === 0 ? 'PASS' : 'FAIL';
       window.__TEST_RESULT__ = { passed, failed, summary, lines };
+      await sendReport(passed, failed, lines.filter((l) => l.startsWith('[')));
+    }
+
+    // Automated runs (scripts/run-tests.mjs) add ?reportToken=; manual opens send nothing.
+    async function sendReport(passedCount, failedCount, results) {
+      const token = new URLSearchParams(location.search).get('reportToken');
+      if (!token) return;
+      await fetch(`/__test_report?reportToken=${encodeURIComponent(token)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passed: passedCount, failed: failedCount, total: passedCount + failedCount, results }),
+      });
     }
 
     main().catch((err) => {
       document.getElementById('output').textContent = `[FAIL] Fatal error: ${err?.stack || err}`;
       document.title = 'FAIL';
       window.__TEST_RESULT__ = { passed, failed: failed + 1, summary: 'FATAL', error: String(err) };
+      sendReport(passed, failed + 1, [...lines.filter((l) => l.startsWith('[')), `[FAIL] Fatal error: ${err?.message || err}`]);
     });
   </script>
 </body>

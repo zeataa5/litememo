@@ -123,7 +123,7 @@ async function photoResultToFile(photo, baseName) {
   }
 
   if (photo.base64String) {
-    assertInputImageSize(estimateBase64DecodedBytes(String(photo.base64String).length));
+    assertInputImageSize(estimateBase64DecodedBytes(String(photo.base64String)));
     const blob = base64ToBlob(photo.base64String, mime);
     return new File([blob], `${baseName}.${ext}`, { type: mime });
   }

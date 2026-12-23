@@ -285,9 +285,17 @@ export function validateImageDimensions(width, height) {
  * (no decoding / no copy). Ignores whitespace-free assumption: callers that may
  * hold whitespace get a safe over-estimate.
  */
-export function estimateBase64DecodedBytes(base64Length) {
-  if (!Number.isFinite(base64Length) || base64Length <= 0) return 0;
-  return Math.floor((base64Length * 3) / 4);
+export function estimateBase64DecodedBytes(input) {
+  // Accepts the base64 string itself (padding-aware) or just its length (upper bound).
+  const isString = typeof input === 'string';
+  const length = isString ? input.length : input;
+  if (!Number.isFinite(length) || length <= 0) return 0;
+  let padding = 0;
+  if (isString) {
+    if (input.endsWith('==')) padding = 2;
+    else if (input.endsWith('=')) padding = 1;
+  }
+  return Math.max(0, Math.floor((length * 3) / 4) - padding);
 }
 
 /**
