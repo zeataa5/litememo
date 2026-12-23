@@ -12,11 +12,12 @@
 import { sortFolderRecords, sortNoteRecords, toImageMeta } from './adapter.js';
 
 const DB_NAME = 'LiteMemoDB';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_NOTES = 'notes';
 const STORE_FOLDERS = 'folders';
 const STORE_IMAGES = 'images';
 const STORE_IMAGE_META = 'image_meta';
+const STORE_TEMPLATES = 'templates';
 
 function txRequest(req) {
   return new Promise((resolve, reject) => {
@@ -87,6 +88,10 @@ export class IndexedDbStorageAdapter {
         if (!db.objectStoreNames.contains(STORE_FOLDERS)) {
           const folderStore = db.createObjectStore(STORE_FOLDERS, { keyPath: 'id' });
           folderStore.createIndex('order', 'order', { unique: false });
+        }
+
+        if (!db.objectStoreNames.contains(STORE_TEMPLATES)) {
+          db.createObjectStore(STORE_TEMPLATES, { keyPath: 'id' });
         }
       };
 
@@ -227,6 +232,30 @@ export class IndexedDbStorageAdapter {
     await txComplete(tx);
   }
 
+  /* ==================== TEMPLATES ==================== */
+
+  async getAllTemplates() {
+    const db = await this.openDB();
+    const tx = db.transaction(STORE_TEMPLATES, 'readonly');
+    const templates = await txRequest(tx.objectStore(STORE_TEMPLATES).getAll());
+    return templates.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  }
+
+  async saveTemplate(template) {
+    const db = await this.openDB();
+    const tx = db.transaction(STORE_TEMPLATES, 'readwrite');
+    tx.objectStore(STORE_TEMPLATES).put(template);
+    await txComplete(tx);
+    return template;
+  }
+
+  async deleteTemplate(templateId) {
+    const db = await this.openDB();
+    const tx = db.transaction(STORE_TEMPLATES, 'readwrite');
+    tx.objectStore(STORE_TEMPLATES).delete(String(templateId));
+    await txComplete(tx);
+  }
+
   /* ==================== IMAGES ==================== */
 
   async saveImage(record) {
@@ -317,10 +346,10 @@ export class IndexedDbStorageAdapter {
     return txRequest(tx.objectStore(STORE_IMAGES).getAll());
   }
 
-  async importData(notes, images, mode = 'merge', folders = []) {
+  async importData(notes, images, mode = 'merge', folders = [], templates = null) {
     const db = await this.openDB();
     const tx = db.transaction(
-      [STORE_NOTES, STORE_IMAGES, STORE_IMAGE_META, STORE_FOLDERS],
+      [STORE_NOTES, STORE_IMAGES, STORE_IMAGE_META, STORE_FOLDERS, STORE_TEMPLATES],
       'readwrite'
     );
     const noteStore = tx.objectStore(STORE_NOTES);
@@ -333,6 +362,12 @@ export class IndexedDbStorageAdapter {
       imageStore.clear();
       metaStore.clear();
       folderStore.clear();
+    }
+
+    if (Array.isArray(templates)) {
+      const templateStore = tx.objectStore(STORE_TEMPLATES);
+      if (mode === 'replace') templateStore.clear();
+      for (const template of templates) templateStore.put(template);
     }
 
     for (const folder of folders || []) {

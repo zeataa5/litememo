@@ -10,6 +10,7 @@
 
 import {
   getAllFolders,
+  getAllTemplates,
   getAllNotes,
   getImageRecord,
   importFolderBackupData,
@@ -247,10 +248,11 @@ function collectReferencedImageIds(notes) {
 async function syncToDirectoryHandle(dirHandle, expectedGen) {
   if (expectedGen !== unlinkGeneration) return null;
 
-  const [notes, folders, imageMetas] = await Promise.all([
+  const [notes, folders, imageMetas, customTemplates] = await Promise.all([
     getAllNotes(),
     getAllFolders(),
     listImageMeta(),
+    getAllTemplates(),
   ]);
   if (expectedGen !== unlinkGeneration) return null;
 
@@ -328,6 +330,7 @@ async function syncToDirectoryHandle(dirHandle, expectedGen) {
     exportedAt: new Date().toISOString(),
     folders,
     notes,
+    customTemplates,
     images: manifestImages,
   };
   const manifestJson = JSON.stringify(manifest, null, 2);
@@ -372,6 +375,7 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
   let notesToImport = validated.notes;
   let foldersToImport = validated.folders || [];
   let imagesToLoad = validated.images;
+  let templatesToImport = validated.customTemplates;
   let keptLocalCount = 0;
 
   if (mode === 'merge') {
@@ -383,6 +387,15 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
     const localNotesById = new Map(localNotes.map((n) => [n.id, n]));
     const localFoldersById = new Map(localFolders.map((f) => [f.id, f]));
     const localImageIds = new Set(localImageMetas.map((m) => m.id));
+
+    if (templatesToImport) {
+      const localTemplateTs = new Map(
+        (await getAllTemplates()).map((t) => [t.id, Number(t.updatedAt) || 0])
+      );
+      templatesToImport = templatesToImport.filter(
+        (t) => !localTemplateTs.has(t.id) || t.updatedAt > localTemplateTs.get(t.id)
+      );
+    }
 
     foldersToImport = [];
     for (const folder of validated.folders || []) {
@@ -483,7 +496,8 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
     mode === 'merge' &&
     notesToImport.length === 0 &&
     foldersToImport.length === 0 &&
-    imageRecords.length === 0
+    imageRecords.length === 0 &&
+    !templatesToImport?.length
   ) {
     return {
       notesCount: 0,
@@ -496,7 +510,13 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
     };
   }
 
-  const res = await importFolderBackupData(notesToImport, imageRecords, mode, foldersToImport);
+  const res = await importFolderBackupData(
+    notesToImport,
+    imageRecords,
+    mode,
+    foldersToImport,
+    templatesToImport
+  );
   return {
     notesCount: res.notesCount,
     foldersCount: res.foldersCount,

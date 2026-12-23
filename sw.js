@@ -1,4 +1,4 @@
-const CACHE_NAME = 'litememo-v18';
+const CACHE_NAME = 'litememo-v19';
 const ASSETS = [
   './',
   './index.html',
@@ -20,6 +20,11 @@ const ASSETS = [
   './js/toolbar.js',
   './js/sidebar.js',
   './js/persistence.js',
+  './js/textHighlight.js',
+  './js/noteOps.js',
+  './js/dialogs.js',
+  './js/bulkSelect.js',
+  './js/findInNote.js',
 ];
 
 self.addEventListener('install', (event) => {

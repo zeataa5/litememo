@@ -17,8 +17,21 @@ import {
   deleteFolder as deleteFolderRecord,
   cleanupOrphanImages,
   getStorageStats,
+  getAllTemplates,
+  saveTemplate,
+  deleteTemplate as deleteTemplateRecord,
 } from './db.js';
 import { isQuotaExceededError } from './persistence.js';
+import { MAX_TEMPLATES, sanitizeTemplate } from './backupValidator.js';
+import {
+  cleanTagName,
+  countTags,
+  isVisibleInView,
+  removeTagsFromList,
+  renameTagInList,
+  reorderFolders,
+} from './noteOps.js';
+import { findMatchRanges, tagQueryOf } from './textHighlight.js';
 
 export const AUTOSAVE_DEBOUNCE_MS = 700;
 export const SAFETY_INTERVAL_MS = 30000;
@@ -64,6 +77,7 @@ export function createEmptyNote(overrides = {}) {
     tags: [],
     pinned: false,
     trashed: false,
+    archived: false,
     blocks: [createBlock('paragraph')],
     createdAt: now,
     updatedAt: now,
@@ -381,9 +395,10 @@ class LiteMemoStore {
   constructor() {
     this.notes = [];
     this.folders = [];
+    this.templates = [];
     this.activeNoteId = null;
     this.filterFolderId = null; // null | '__unfiled__' | folderId
-    this.filterTag = null; // null | '__pinned__' | '__trash__' | tagName
+    this.filterTag = null; // null | '__pinned__' | '__trash__' | '__archive__' | tagName
     this.searchQuery = '';
     this.sortBy = this._readSortPref(); // 'updated' | 'created' | 'title'
     this.saveStatus = 'saved'; // 'saved' | 'pending' | 'saving' | 'error'
@@ -428,9 +443,11 @@ class LiteMemoStore {
 
     this.notes = notes;
     this.folders = folders || [];
+    this.templates = await getAllTemplates();
     this.sortNotes();
     this.sortFolders();
-    const firstActive = this.notes.find((n) => !n.trashed) || this.notes[0];
+    const firstActive =
+      this._firstOpenNote() || this.notes.find((n) => !n.trashed) || this.notes[0];
     this.activeNoteId = firstActive ? firstActive.id : null;
     this.resetHistory();
     this.startSafetyTimer();
@@ -557,7 +574,7 @@ class LiteMemoStore {
       byFolderId.set(f.id, 0);
     }
     for (const n of this.notes) {
-      if (n.trashed) continue;
+      if (n.trashed || n.archived) continue;
       totalActive += 1;
       const validId = this.getValidFolderId(n.folderId);
       if (validId) {
@@ -570,36 +587,38 @@ class LiteMemoStore {
   }
 
   getAllTagsWithCounts() {
-    const counts = new Map();
-    const scopeFolder = this.filterTag !== '__trash__' ? this.filterFolderId : null;
-    for (const n of this.notes) {
-      if (n.trashed) continue;
-      if (scopeFolder && !this._noteMatchesFolderFilter(n, scopeFolder)) continue;
-      for (const tag of n.tags || []) {
-        counts.set(tag, (counts.get(tag) || 0) + 1);
-      }
-    }
-    return Array.from(counts.entries())
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ko'));
+    const scopeFolder = this.getScopeFolderId();
+    return countTags(
+      this.notes.filter(
+        (n) =>
+          !n.trashed &&
+          !n.archived &&
+          (!scopeFolder || this._noteMatchesFolderFilter(n, scopeFolder))
+      )
+    );
+  }
+
+  /** Folder filter in effect; trash and archive views span every folder. */
+  getScopeFolderId() {
+    return this.filterTag === '__trash__' || this.filterTag === '__archive__'
+      ? null
+      : this.filterFolderId;
   }
 
   getFilteredNotes() {
     const q = this.searchQuery.trim().toLowerCase();
+    const tagQ = tagQueryOf(q);
+    const scopeFolder = this.getScopeFolderId();
     return this.notes.filter((note) => {
-      if (this.filterTag === '__trash__') {
-        if (!note.trashed) return false;
-      } else {
-        if (note.trashed) return false;
-        if (!this._noteMatchesFolderFilter(note)) return false;
-        if (this.filterTag === '__pinned__' && !note.pinned) return false;
-        if (
-          this.filterTag &&
-          this.filterTag !== '__pinned__' &&
-          !(note.tags || []).includes(this.filterTag)
-        ) {
-          return false;
-        }
+      if (!isVisibleInView(note, this.filterTag)) return false;
+      if (scopeFolder && !this._noteMatchesFolderFilter(note, scopeFolder)) return false;
+      if (this.filterTag === '__pinned__' && !note.pinned) return false;
+      if (
+        this.filterTag &&
+        !this.filterTag.startsWith('__') &&
+        !(note.tags || []).includes(this.filterTag)
+      ) {
+        return false;
       }
 
       if (!q) return true;
@@ -613,7 +632,11 @@ class LiteMemoStore {
           (b.detail && b.detail.toLowerCase().includes(q)) ||
           (b.caption && b.caption.toLowerCase().includes(q))
       );
-      return inTitle || inTags || inFolder || inBlocks;
+      const inHashTag =
+        q.startsWith('#') &&
+        Boolean(tagQ) &&
+        (note.tags || []).some((t) => findMatchRanges(t, tagQ).length > 0);
+      return inTitle || inTags || inHashTag || inFolder || inBlocks;
     });
   }
 
@@ -777,7 +800,7 @@ class LiteMemoStore {
     if (this.dirty) {
       await this.flushSave('새 메모 작성 전 저장');
     }
-    if (this.filterTag === '__trash__') {
+    if (this.filterTag === '__trash__' || this.filterTag === '__archive__') {
       this.filterTag = null;
     }
     const initialTags =
@@ -814,8 +837,16 @@ class LiteMemoStore {
   }
 
   async createNoteFromTemplate(templateId) {
-    const tpl = NOTE_TEMPLATES.find((t) => t.id === templateId) || NOTE_TEMPLATES[0];
-    const preset = tpl.build();
+    const custom = this.templates.find((t) => t.id === templateId);
+    const preset = custom
+      ? {
+          title: custom.title,
+          icon: custom.icon,
+          cover: custom.cover,
+          tags: [...custom.tags],
+          blocks: custom.blocks.map((b) => ({ ...b, id: uid('blk') })),
+        }
+      : (NOTE_TEMPLATES.find((t) => t.id === templateId) || NOTE_TEMPLATES[0]).build();
     const filterTag =
       this.filterTag && !this.filterTag.startsWith('__') ? this.filterTag : null;
     const mergedTags = Array.from(
@@ -835,6 +866,7 @@ class LiteMemoStore {
     copy.folderId = this.getValidFolderId(src.folderId);
     copy.pinned = false;
     copy.trashed = false;
+    copy.archived = false;
     copy.createdAt = now;
     copy.updatedAt = now;
     copy.blocks = copy.blocks.map((b) => ({ ...b, id: uid('blk') }));
@@ -869,21 +901,181 @@ class LiteMemoStore {
     note.updatedAt = Date.now();
     await saveNote(note);
 
-    if (this.activeNoteId === noteId) {
-      const next = this.notes.find((n) => !n.trashed);
-      if (next) {
-        this.activeNoteId = next.id;
-      } else {
-        const created = createEmptyNote();
-        this.notes.unshift(created);
-        await saveNote(created);
-        this.activeNoteId = created.id;
-      }
-      this.resetHistory();
-    }
+    if (this.activeNoteId === noteId) await this._openAnotherNote();
     this.emit('active-note-changed');
     this.emit('list-update');
     this.emit('data-persisted', '휴지통 이동');
+  }
+
+  _firstOpenNote() {
+    return this.notes.find((n) => !n.trashed && !n.archived) || null;
+  }
+
+  /** Makes another visible note active (creating an empty one when none is left). */
+  async _openAnotherNote() {
+    let next = this._firstOpenNote();
+    if (!next) {
+      next = createEmptyNote();
+      this.notes.unshift(next);
+      await saveNote(next);
+    }
+    this.activeNoteId = next.id;
+    this.resetHistory();
+  }
+
+  /* ==================== BULK / ARCHIVE / TAGS ==================== */
+
+  /** Applies `mutate(note)` to each note; a `false` return means "unchanged". */
+  async _updateNotes(noteIds, mutate, reason) {
+    const ids = new Set(noteIds);
+    if (this.dirty) await this.flushSave(`${reason} 전 저장`);
+    const now = Date.now();
+    const changed = [];
+    for (const note of this.notes) {
+      if (!ids.has(note.id) || mutate(note) === false) continue;
+      note.updatedAt = now;
+      await saveNote(note);
+      changed.push(note);
+    }
+    if (changed.length === 0) return 0;
+
+    const active = changed.find((n) => n.id === this.activeNoteId);
+    if (active) {
+      // Older undo snapshots would silently revert the bulk change.
+      this.resetHistory();
+    }
+    this.sortNotes();
+    if (active?.trashed && this.filterTag !== '__trash__') await this._openAnotherNote();
+    if (active) this.emit('active-note-changed');
+    this.emit('list-update');
+    this.emit('data-persisted', reason);
+    return changed.length;
+  }
+
+  setArchived(noteIds, archived) {
+    const next = Boolean(archived);
+    return this._updateNotes(
+      noteIds,
+      (note) => {
+        if (note.trashed || Boolean(note.archived) === next) return false;
+        note.archived = next;
+        return true;
+      },
+      next ? '보관' : '보관 해제'
+    );
+  }
+
+  bulkMoveToFolder(noteIds, folderId) {
+    const validId = folderId ? this.getValidFolderId(folderId) : null;
+    return this._updateNotes(
+      noteIds,
+      (note) => {
+        if (note.trashed || (note.folderId || null) === validId) return false;
+        note.folderId = validId;
+        return true;
+      },
+      '폴더 이동'
+    );
+  }
+
+  bulkAddTag(noteIds, rawTag) {
+    const tag = cleanTagName(rawTag);
+    if (!tag) return Promise.resolve(0);
+    return this._updateNotes(
+      noteIds,
+      (note) => {
+        if (note.trashed || (note.tags || []).includes(tag)) return false;
+        note.tags = [...(note.tags || []), tag];
+        return true;
+      },
+      '태그 추가'
+    );
+  }
+
+  bulkMoveToTrash(noteIds) {
+    return this._updateNotes(
+      noteIds,
+      (note) => {
+        if (note.trashed) return false;
+        note.trashed = true;
+        note.pinned = false;
+        return true;
+      },
+      '휴지통 이동'
+    );
+  }
+
+  bulkRestore(noteIds) {
+    return this._updateNotes(
+      noteIds,
+      (note) => {
+        if (!note.trashed) return false;
+        note.trashed = false;
+        return true;
+      },
+      '휴지통 복구'
+    );
+  }
+
+  /** Renames a tag on every note (archived and trashed included), merging duplicates. */
+  async renameTag(from, rawTo) {
+    const to = cleanTagName(rawTo);
+    if (!to || to === from) return 0;
+    if (this.filterTag === from) this.filterTag = to;
+    return this._updateNotes(
+      this.notes.map((n) => n.id),
+      (note) => {
+        const tags = renameTagInList(note.tags, from, to);
+        if (!tags) return false;
+        note.tags = tags;
+        return true;
+      },
+      '태그 이름 변경'
+    );
+  }
+
+  async deleteTags(tagNames) {
+    if (tagNames.includes(this.filterTag)) this.filterTag = null;
+    return this._updateNotes(
+      this.notes.map((n) => n.id),
+      (note) => {
+        const tags = removeTagsFromList(note.tags, tagNames);
+        if (!tags) return false;
+        note.tags = tags;
+        return true;
+      },
+      '태그 삭제'
+    );
+  }
+
+  /* ==================== CUSTOM TEMPLATES ==================== */
+
+  async saveActiveAsTemplate(name) {
+    const note = this.getActiveNote();
+    if (!note) throw new Error('저장할 메모가 없습니다.');
+    if (this.templates.length >= MAX_TEMPLATES) {
+      throw new Error(`템플릿은 최대 ${MAX_TEMPLATES}개까지 저장할 수 있습니다.`);
+    }
+    const now = Date.now();
+    const template = sanitizeTemplate({
+      ...this.cloneNoteSnapshot(note),
+      id: uid('tpl'),
+      name,
+      createdAt: now,
+      updatedAt: now,
+    });
+    if (!template) throw new Error('템플릿 이름을 입력해 주세요.');
+    await saveTemplate(template);
+    this.templates.push(template);
+    this.emit('data-persisted', '템플릿 저장');
+    const skippedImages = note.blocks.filter((b) => b.type === 'image').length;
+    return { template, skippedImages };
+  }
+
+  async deleteTemplate(templateId) {
+    await deleteTemplateRecord(templateId);
+    this.templates = this.templates.filter((t) => t.id !== templateId);
+    this.emit('data-persisted', '템플릿 삭제');
   }
 
   async restoreFromTrash(noteId) {
@@ -899,62 +1091,38 @@ class LiteMemoStore {
   }
 
   async deletePermanently(noteId) {
-    await deleteNotePermanent(noteId);
-    this.notes = this.notes.filter((n) => n.id !== noteId);
+    await this.deleteManyPermanently([noteId]);
+  }
+
+  async deleteManyPermanently(noteIds, reason = '영구 삭제') {
+    const ids = new Set(noteIds);
+    const targets = this.notes.filter((n) => ids.has(n.id));
+    if (targets.length === 0) return 0;
+    for (const note of targets) {
+      await deleteNotePermanent(note.id);
+    }
+    this.notes = this.notes.filter((n) => !ids.has(n.id));
     await cleanupOrphanImages({ extraReferencedIds: this.getAllInMemoryImageIds() });
 
-    if (this.activeNoteId === noteId) {
-      const next = this.notes.find((n) => !n.trashed) || this.notes[0];
-      if (next) {
-        this.activeNoteId = next.id;
-      } else {
-        const created = createEmptyNote();
-        this.notes.unshift(created);
-        await saveNote(created);
-        this.activeNoteId = created.id;
-      }
-      this.resetHistory();
-    }
+    if (!this.notes.some((n) => n.id === this.activeNoteId)) await this._openAnotherNote();
     this.emit('active-note-changed');
     this.emit('list-update');
-    this.emit('data-persisted', '영구 삭제');
+    this.emit('data-persisted', reason);
+    return targets.length;
   }
 
   async emptyTrash() {
-    const trashedNotes = this.notes.filter((n) => n.trashed);
-    if (trashedNotes.length === 0) return 0;
-
-    const trashedIds = new Set(trashedNotes.map((n) => n.id));
-    for (const note of trashedNotes) {
-      await deleteNotePermanent(note.id);
-    }
-    this.notes = this.notes.filter((n) => !trashedIds.has(n.id));
-    await cleanupOrphanImages({ extraReferencedIds: this.getAllInMemoryImageIds() });
-
-    if (trashedIds.has(this.activeNoteId) || !this.notes.some((n) => n.id === this.activeNoteId)) {
-      const next = this.notes.find((n) => !n.trashed);
-      if (next) {
-        this.activeNoteId = next.id;
-      } else {
-        const created = createEmptyNote();
-        this.notes.unshift(created);
-        await saveNote(created);
-        this.activeNoteId = created.id;
-      }
-      this.resetHistory();
-    }
-
+    const trashedIds = this.notes.filter((n) => n.trashed).map((n) => n.id);
+    if (trashedIds.length === 0) return 0;
     this.filterTag = null;
-    this.emit('active-note-changed');
-    this.emit('list-update');
-    this.emit('data-persisted', '휴지통 비우기');
-    return trashedNotes.length;
+    return this.deleteManyPermanently(trashedIds, '휴지통 비우기');
   }
 
   async reloadFromDB() {
     const [notes, folders] = await Promise.all([getAllNotes(), getAllFolders()]);
     this.notes = notes;
     this.folders = folders || [];
+    this.templates = await getAllTemplates();
     this.sortNotes();
     this.sortFolders();
     if (
@@ -965,7 +1133,8 @@ class LiteMemoStore {
       this.filterFolderId = null;
     }
     if (!this.notes.some((n) => n.id === this.activeNoteId)) {
-      const first = this.notes.find((n) => !n.trashed) || this.notes[0];
+      const first =
+        this._firstOpenNote() || this.notes.find((n) => !n.trashed) || this.notes[0];
       if (first) {
         this.activeNoteId = first.id;
       } else {
@@ -1042,6 +1211,18 @@ class LiteMemoStore {
     return folder;
   }
 
+  async moveFolder(folderId, direction) {
+    const result = reorderFolders(this.folders, folderId, direction);
+    if (!result) return false;
+    this.folders = result.folders;
+    for (const folder of result.changed) {
+      await saveFolder(folder);
+    }
+    this.emit('list-update');
+    this.emit('data-persisted', '폴더 순서 변경');
+    return true;
+  }
+
   async deleteFolder(folderId) {
     await deleteFolderRecord(folderId);
     this.folders = this.folders.filter((f) => f.id !== folderId);
@@ -1098,17 +1279,18 @@ class LiteMemoStore {
           ? this.getValidFolderId(folderId)
           : null;
     this.filterFolderId = next;
-    if (this.filterTag === '__trash__') {
+    if (this.filterTag === '__trash__' || this.filterTag === '__archive__') {
       this.filterTag = null;
     } else if (this.filterTag === '__pinned__') {
       const hasPinned = this.notes.some(
-        (n) => !n.trashed && n.pinned && this._noteMatchesFolderFilter(n, next)
+        (n) => !n.trashed && !n.archived && n.pinned && this._noteMatchesFolderFilter(n, next)
       );
       if (!hasPinned) this.filterTag = null;
     } else if (this.filterTag && !this.filterTag.startsWith('__')) {
       const hasTag = this.notes.some(
         (n) =>
           !n.trashed &&
+          !n.archived &&
           this._noteMatchesFolderFilter(n, next) &&
           (n.tags || []).includes(this.filterTag)
       );

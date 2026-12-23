@@ -2,7 +2,7 @@
 /**
  * Zero-dependency test runner:
  *  (a) `node --check` for js/**\/*.js, sw.js and scripts/*.mjs
- *  (b) serves the repo on 127.0.0.1:<random> and runs tests/security-selftest.html
+ *  (b) serves the repo on 127.0.0.1:<random> and runs each tests/*-selftest.html page
  *      in a headless Chromium-family browser, which POSTs its results back.
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const TIMEOUT_MS = 60_000;
+const TEST_PAGES = ['tests/security-selftest.html', 'tests/features-selftest.html'];
 const MAX_REPORT_BYTES = 1024 * 1024;
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -141,7 +142,7 @@ async function stopBrowser(child) {
   await Promise.race([exited, new Promise((ok) => setTimeout(ok, 5000).unref())]);
 }
 
-async function runBrowserTests() {
+async function runBrowserTests(page) {
   const token = randomBytes(16).toString('hex');
   const browser = findBrowser();
   let server;
@@ -167,7 +168,7 @@ async function runBrowserTests() {
     if (process.platform === 'linux' || process.env.CI) {
       args.push('--no-sandbox', '--disable-dev-shm-usage');
     }
-    args.push(`http://127.0.0.1:${server.address().port}/tests/security-selftest.html?reportToken=${token}`);
+    args.push(`http://127.0.0.1:${server.address().port}/${page}?reportToken=${token}`);
 
     console.log(`Browser: ${browser}`);
     child = spawn(browser, args, { stdio: 'ignore', detached: process.platform !== 'win32' });
@@ -198,10 +199,19 @@ async function runBrowserTests() {
 
 try {
   syntaxCheck();
-  const { passed, failed, total, results } = await runBrowserTests();
-  for (const line of results || []) console.log(line);
-  console.log(`\nTotal: ${total}, Passed: ${passed}, Failed: ${failed}`);
-  process.exitCode = failed === 0 && total > 0 ? 0 : 1;
+  const sum = { passed: 0, failed: 0, total: 0 };
+  let emptyPage = false;
+  for (const page of TEST_PAGES) {
+    console.log(`\n== ${page}`);
+    const { passed, failed, total, results } = await runBrowserTests(page);
+    for (const line of results || []) console.log(line);
+    if (!total) emptyPage = true;
+    sum.passed += passed;
+    sum.failed += failed;
+    sum.total += total;
+  }
+  console.log(`\nTotal: ${sum.total}, Passed: ${sum.passed}, Failed: ${sum.failed}`);
+  process.exitCode = sum.failed === 0 && !emptyPage ? 0 : 1;
 } catch (err) {
   console.error(`Test run failed: ${err.message}`);
   process.exitCode = 1;

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS notes (
   pinned INTEGER NOT NULL DEFAULT 0,
   trashed INTEGER NOT NULL DEFAULT 0,
   blocks_json TEXT NOT NULL DEFAULT '[]',
+  archived INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -52,6 +53,12 @@ CREATE TABLE IF NOT EXISTS folders (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_folders_order ON folders(sort_order ASC, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS templates (
+  id TEXT PRIMARY KEY NOT NULL,
+  data_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS image_meta (
   id TEXT PRIMARY KEY NOT NULL,
@@ -134,6 +141,7 @@ function rowToNote(row) {
     tags: safeParseJsonArray(row.tags_json),
     pinned: Boolean(row.pinned),
     trashed: Boolean(row.trashed),
+    archived: Boolean(row.archived),
     blocks: safeParseJsonArray(row.blocks_json),
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
@@ -155,7 +163,12 @@ function noteToParams(note) {
     JSON.stringify(Array.isArray(note.blocks) ? note.blocks : []),
     Number(note.createdAt) || Date.now(),
     Number(note.updatedAt) || Date.now(),
+    note.archived ? 1 : 0,
   ];
+}
+
+function templateToParams(template) {
+  return [String(template.id), JSON.stringify(template), Number(template.createdAt) || Date.now()];
 }
 
 function rowToFolder(row) {
@@ -200,8 +213,12 @@ function rowToImageEntry(row) {
 
 const UPSERT_NOTE_SQL = `
 INSERT OR REPLACE INTO notes
-  (id, title, icon, cover, folder_id, tags_json, pinned, trashed, blocks_json, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  (id, title, icon, cover, folder_id, tags_json, pinned, trashed, blocks_json, created_at, updated_at, archived)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+
+const UPSERT_TEMPLATE_SQL = `
+INSERT OR REPLACE INTO templates (id, data_json, created_at) VALUES (?, ?, ?)
 `;
 
 const UPSERT_FOLDER_SQL = `
@@ -314,6 +331,13 @@ export class CapacitorStorageAdapter {
       await this._sqlite.execute({
         database: this.dbName,
         statements: 'ALTER TABLE notes ADD COLUMN folder_id TEXT DEFAULT NULL;',
+      });
+    }
+    const hasArchived = (tableInfo?.values || []).some((col) => col?.name === 'archived');
+    if (!hasArchived) {
+      await this._sqlite.execute({
+        database: this.dbName,
+        statements: 'ALTER TABLE notes ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;',
       });
     }
     await this._sqlite.execute({
@@ -452,6 +476,47 @@ export class CapacitorStorageAdapter {
         { statement: 'DELETE FROM folders WHERE id = ?', values: [id] },
         { statement: 'UPDATE notes SET folder_id = NULL WHERE folder_id = ?', values: [id] },
       ],
+      transaction: true,
+    });
+  }
+
+  /* ==================== TEMPLATES ==================== */
+
+  async getAllTemplates() {
+    await this.init();
+    const res = await this._sqlite.query({
+      database: this.dbName,
+      statement: 'SELECT data_json FROM templates ORDER BY created_at ASC',
+      values: [],
+    });
+    const templates = [];
+    for (const row of res?.values || []) {
+      try {
+        templates.push(JSON.parse(row.data_json));
+      } catch {
+        /* skip corrupted row */
+      }
+    }
+    return templates;
+  }
+
+  async saveTemplate(template) {
+    await this.init();
+    await this._sqlite.run({
+      database: this.dbName,
+      statement: UPSERT_TEMPLATE_SQL,
+      values: templateToParams(template),
+      transaction: true,
+    });
+    return template;
+  }
+
+  async deleteTemplate(templateId) {
+    await this.init();
+    await this._sqlite.run({
+      database: this.dbName,
+      statement: 'DELETE FROM templates WHERE id = ?',
+      values: [String(templateId)],
       transaction: true,
     });
   }
@@ -601,7 +666,7 @@ export class CapacitorStorageAdapter {
     return results;
   }
 
-  async importData(notes, images, mode = 'merge', folders = []) {
+  async importData(notes, images, mode = 'merge', folders = [], templates = null) {
     await this.init();
     const oldCache = await this._ensureImageCache();
     const oldPaths =
@@ -632,6 +697,13 @@ export class CapacitorStorageAdapter {
 
     for (const folder of folders || []) {
       set.push({ statement: UPSERT_FOLDER_SQL, values: folderToParams(folder) });
+    }
+
+    if (Array.isArray(templates)) {
+      if (mode === 'replace') set.push({ statement: 'DELETE FROM templates', values: [] });
+      for (const template of templates) {
+        set.push({ statement: UPSERT_TEMPLATE_SQL, values: templateToParams(template) });
+      }
     }
 
     for (const note of notes) {

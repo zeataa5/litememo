@@ -39,6 +39,10 @@ import {
   restoreFromLinkedFolder,
   unlinkLocalBackupFolder,
 } from './localFileBackup.js';
+import { BulkSelection } from './bulkSelect.js';
+import { createTagManager } from './dialogs.js';
+import { countTags } from './noteOps.js';
+import { buildSearchSnippet, setHighlightedText, tagQueryOf } from './textHighlight.js';
 
 const FOLDERS_COLLAPSED_KEY = 'litememo_folders_collapsed';
 const FOLDER_ICONS = ['📁', '💼', '🏠', '📚', '💡', '🛒', '✈️', '🎯', '❤️', '🔧', '🗓️', '🗂️'];
@@ -73,6 +77,10 @@ export class SidebarDrawer {
     this.selectedFolderIcon = '📁';
     this.assignAfterCreateNoteId = null;
     this.folderPickerNoteId = null;
+    this.folderPickerBulk = null;
+    this.reorderingFolders = false;
+    this.bulk = new BulkSelection(this, { onToast: (m) => this.callbacks.onToast?.(m) });
+    this.tagManager = createTagManager({ onToast: (m) => this.callbacks.onToast?.(m) });
     this.bindEvents();
     this.applyFoldersCollapsedState();
     this.bindInstallPromptEvents();
@@ -130,6 +138,15 @@ export class SidebarDrawer {
 
     this.el.addFolderBtn?.addEventListener('click', () => {
       this.openFolderCreateModal();
+    });
+
+    this.el.reorderFoldersBtn?.addEventListener('click', () => {
+      this.reorderingFolders = !this.reorderingFolders;
+      if (this.reorderingFolders && this.foldersCollapsed) {
+        this.foldersCollapsed = false;
+        this.applyFoldersCollapsedState();
+      }
+      this.renderFolderList();
     });
 
     // Folder form modal (create / edit / delete)
@@ -1047,11 +1064,12 @@ export class SidebarDrawer {
     this.callbacks.onToast?.(`'${folder.name}' 폴더를 삭제했습니다.`);
   }
 
-  openFolderPickerModal(noteId = store.activeNoteId) {
+  /** Pass `bulk: { onPick(folderId, name) }` to move a multi-selection instead of one note. */
+  openFolderPickerModal(noteId = store.activeNoteId, bulk = null) {
     const modal = this.el.folderPickerModal;
     const listEl = this.el.folderPickerList;
     const note = store.notes.find((n) => n.id === noteId);
-    if (!modal || !listEl || !note || note.trashed) return;
+    if (!modal || !listEl || (!bulk && (!note || note.trashed))) return;
 
     if (
       window.innerWidth < 960 &&
@@ -1063,8 +1081,10 @@ export class SidebarDrawer {
       hideNativeKeyboard();
     }
 
-    this.folderPickerNoteId = note.id;
-    const currentFolderId = store.getValidFolderId(note.folderId);
+    this.folderPickerNoteId = bulk ? null : note.id;
+    this.folderPickerBulk = bulk;
+    if (this.el.folderPickerNewBtn) this.el.folderPickerNewBtn.hidden = Boolean(bulk);
+    const currentFolderId = bulk ? undefined : store.getValidFolderId(note.folderId);
     listEl.replaceChildren();
 
     const addOption = (id, icon, name) => {
@@ -1094,6 +1114,10 @@ export class SidebarDrawer {
 
       btn.addEventListener('click', async () => {
         this.closeFolderPickerModal();
+        if (bulk) {
+          await bulk.onPick(id, name);
+          return;
+        }
         const moved = await store.moveNoteToFolder(note.id, id);
         if (moved) {
           this.callbacks.onToast?.(
@@ -1116,6 +1140,7 @@ export class SidebarDrawer {
   closeFolderPickerModal() {
     if (this.el.folderPickerModal) this.el.folderPickerModal.hidden = true;
     this.folderPickerNoteId = null;
+    this.folderPickerBulk = null;
   }
 
   render() {
@@ -1132,14 +1157,21 @@ export class SidebarDrawer {
     list.replaceChildren();
 
     const { totalActive, unfiledCount, byFolderId } = store.getFolderCounts();
-    const isTrashActive = store.filterTag === '__trash__';
+    const isSpecialView = store.filterTag === '__trash__' || store.filterTag === '__archive__';
+    const reorderBtn = this.el.reorderFoldersBtn;
+    if (store.folders.length < 2) this.reorderingFolders = false;
+    if (reorderBtn) {
+      reorderBtn.hidden = store.folders.length < 2;
+      reorderBtn.setAttribute('aria-pressed', String(this.reorderingFolders));
+      reorderBtn.textContent = this.reorderingFolders ? '완료' : '순서';
+    }
 
     const createRow = ({ label, icon, count, filterVal, folderIdForEdit = null }) => {
       const row = document.createElement('div');
       row.className = 'folder-row';
       row.setAttribute('role', 'listitem');
 
-      const isActive = !isTrashActive && store.filterFolderId === filterVal;
+      const isActive = !isSpecialView && store.filterFolderId === filterVal;
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `folder-item-btn ${isActive ? 'is-active' : ''}`;
@@ -1162,7 +1194,23 @@ export class SidebarDrawer {
       });
       row.appendChild(btn);
 
-      if (folderIdForEdit) {
+      if (folderIdForEdit && this.reorderingFolders) {
+        const index = store.folders.findIndex((f) => f.id === folderIdForEdit);
+        for (const [dir, glyph, word] of [[-1, '↑', '위로'], [1, '↓', '아래로']]) {
+          const moveBtn = document.createElement('button');
+          moveBtn.type = 'button';
+          moveBtn.className = 'folder-move-btn';
+          moveBtn.textContent = glyph;
+          moveBtn.title = `${word} 이동`;
+          moveBtn.setAttribute('aria-label', `${label} 폴더 ${word} 이동`);
+          moveBtn.disabled = dir < 0 ? index === 0 : index === store.folders.length - 1;
+          moveBtn.addEventListener('click', async () => {
+            moveBtn.disabled = true;
+            await store.moveFolder(folderIdForEdit, dir);
+          });
+          row.appendChild(moveBtn);
+        }
+      } else if (folderIdForEdit) {
         const editBtn = document.createElement('button');
         editBtn.type = 'button';
         editBtn.className = 'folder-edit-btn';
@@ -1234,16 +1282,16 @@ export class SidebarDrawer {
     const wrap = this.el.tagFilters;
     wrap.replaceChildren();
 
-    const scopeFolder = store.filterTag !== '__trash__' ? store.filterFolderId : null;
-    const activeCount = store.notes.filter(
-      (n) => !n.trashed && (!scopeFolder || store._noteMatchesFolderFilter(n, scopeFolder))
-    ).length;
-    const pinnedCount = store.notes.filter(
+    const scopeFolder = store.getScopeFolderId();
+    const inScope = store.notes.filter(
       (n) =>
         !n.trashed &&
-        n.pinned &&
+        !n.archived &&
         (!scopeFolder || store._noteMatchesFolderFilter(n, scopeFolder))
-    ).length;
+    );
+    const activeCount = inScope.length;
+    const pinnedCount = inScope.filter((n) => n.pinned).length;
+    const archivedCount = store.notes.filter((n) => !n.trashed && n.archived).length;
     const trashCount = store.notes.filter((n) => n.trashed).length;
 
     const addChip = (label, value, count, extraClass = '') => {
@@ -1266,6 +1314,17 @@ export class SidebarDrawer {
       addChip('★ 고정', '__pinned__', pinnedCount);
     }
 
+    // Archive and tag management come before the tags so they stay reachable without scrolling.
+    addChip('보관함', '__archive__', archivedCount, 'chip-archive');
+    if (countTags(store.notes).length > 0) {
+      const manage = document.createElement('button');
+      manage.type = 'button';
+      manage.className = 'filter-chip chip-manage';
+      manage.textContent = '태그 관리';
+      manage.addEventListener('click', () => this.tagManager.open());
+      wrap.appendChild(manage);
+    }
+
     const tags = store.getAllTagsWithCounts();
     for (const t of tags) {
       addChip(`#${t.name}`, t.name, t.count);
@@ -1281,6 +1340,9 @@ export class SidebarDrawer {
     list.replaceChildren();
 
     const notes = store.getFilteredNotes();
+    this.bulk.sync(notes);
+    const query = store.searchQuery.trim();
+    const highlightQuery = tagQueryOf(query);
     if (notes.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'sidebar-empty';
@@ -1288,6 +1350,8 @@ export class SidebarDrawer {
         empty.textContent = '휴지통이 비어 있습니다.';
       } else if (store.searchQuery.trim()) {
         empty.textContent = '검색 결과가 없습니다.';
+      } else if (store.filterTag === '__archive__') {
+        empty.textContent = '보관한 메모가 없습니다.';
       } else if (store.filterTag) {
         empty.textContent = '해당 태그의 메모가 없습니다.';
       } else if (store.filterFolderId === '__unfiled__') {
@@ -1319,8 +1383,18 @@ export class SidebarDrawer {
       iconEl.textContent = note.icon || '📝';
       const titleEl = document.createElement('span');
       titleEl.className = 'note-item-title';
-      titleEl.textContent = (note.title || '').trim() || '제목 없음';
+      setHighlightedText(titleEl, (note.title || '').trim() || '제목 없음', query);
       titleWrap.append(iconEl, titleEl);
+      if (this.bulk.active) {
+        const checked = this.bulk.selected.has(note.id);
+        const check = document.createElement('span');
+        check.className = `note-item-check ${checked ? 'is-checked' : ''}`;
+        check.setAttribute('aria-hidden', 'true');
+        check.textContent = checked ? '✓' : '';
+        titleWrap.prepend(check);
+        item.classList.toggle('is-selected', checked);
+        item.setAttribute('aria-pressed', String(checked));
+      }
 
       const timeEl = document.createElement('span');
       timeEl.className = 'note-item-time';
@@ -1331,7 +1405,7 @@ export class SidebarDrawer {
 
       const previewEl = document.createElement('div');
       previewEl.className = 'note-item-preview';
-      previewEl.textContent = preview;
+      setHighlightedText(previewEl, buildSearchSnippet(note, query) ?? preview, query);
 
       const metaRow = document.createElement('div');
       metaRow.className = 'note-item-meta';
@@ -1347,7 +1421,7 @@ export class SidebarDrawer {
       for (const tag of (note.tags || []).slice(0, 3)) {
         const tEl = document.createElement('span');
         tEl.className = 'note-item-tag';
-        tEl.textContent = `#${tag}`;
+        setHighlightedText(tEl, `#${tag}`, highlightQuery);
         metaRow.appendChild(tEl);
       }
 
@@ -1371,6 +1445,10 @@ export class SidebarDrawer {
       }
 
       item.addEventListener('click', async () => {
+        if (this.bulk.active) {
+          this.bulk.toggle(note.id);
+          return;
+        }
         await store.selectNote(note.id);
         if (window.innerWidth < 960) {
           this.close();

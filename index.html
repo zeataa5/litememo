@@ -52,10 +52,11 @@
             <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/>
             <path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
           </svg>
-          <input id="searchNotesInput" type="search" placeholder="제목, 본문, #태그 검색…" autocomplete="off" />
+          <input id="searchNotesInput" type="search" placeholder="검색 (#태그)" autocomplete="off" />
           <button id="searchClearBtn" type="button" class="search-clear-btn" hidden aria-label="검색어 지우기">×</button>
         </div>
         <button id="sortNotesBtn" type="button" class="sort-toggle-btn" title="정렬 기준 변경" aria-label="정렬 기준 변경">수정순</button>
+        <button id="selectModeBtn" type="button" class="sort-toggle-btn" title="여러 메모 선택" aria-pressed="false">선택</button>
       </div>
 
       <!-- Folders Section (1-level folders) -->
@@ -70,6 +71,15 @@
           >
             <span class="section-chevron" aria-hidden="true">▾</span>
             <span>폴더</span>
+          </button>
+          <button
+            id="reorderFoldersBtn"
+            type="button"
+            class="sidebar-section-add-btn reorder-folders-btn"
+            aria-pressed="false"
+            hidden
+          >
+            순서
           </button>
           <button
             id="addFolderBtn"
@@ -95,6 +105,22 @@
 
       <!-- Notes List -->
       <div id="noteList" class="note-list" role="list"></div>
+
+      <!-- Multi-select bulk actions -->
+      <div id="bulkBar" class="bulk-bar" role="toolbar" aria-label="선택한 메모 일괄 처리" hidden>
+        <div class="bulk-bar-head">
+          <span id="bulkCount" class="bulk-count" aria-live="polite">0개 선택</span>
+          <button id="bulkSelectAllBtn" type="button" class="checklist-tool-btn">전체 선택</button>
+        </div>
+        <div class="bulk-bar-actions">
+          <button id="bulkFolderBtn" type="button" class="bulk-btn">폴더 이동</button>
+          <button id="bulkTagBtn" type="button" class="bulk-btn">태그 추가</button>
+          <button id="bulkArchiveBtn" type="button" class="bulk-btn">보관</button>
+          <button id="bulkTrashBtn" type="button" class="bulk-btn is-danger">휴지통</button>
+          <button id="bulkRestoreBtn" type="button" class="bulk-btn" hidden>복원</button>
+          <button id="bulkDeleteBtn" type="button" class="bulk-btn is-danger" hidden>영구 삭제</button>
+        </div>
+      </div>
 
       <!-- Storage Stats + JSON Backup / Restore -->
       <div class="sidebar-footer">
@@ -141,6 +167,12 @@
         </div>
 
         <div class="topbar-right">
+          <button id="findInNoteBtn" type="button" class="icon-btn" title="메모에서 찾기 (Ctrl+F)" aria-label="메모에서 찾기">
+            <svg viewBox="0 0 20 20" fill="none">
+              <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+          </button>
           <button id="pinNoteBtn" type="button" class="icon-btn" title="상단 고정" aria-label="상단 고정">
             <svg viewBox="0 0 20 20" fill="none">
               <path d="M10 3.2l2.05 4.15 4.58.67-3.31 3.23.78 4.56L10 13.65l-4.1 2.16.78-4.56-3.31-3.23 4.58-.67L10 3.2z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
@@ -162,6 +194,8 @@
             <div id="moreMenuPopover" class="popover-menu" hidden>
               <button id="openTemplateMenuBtn" type="button" class="popover-item">템플릿으로 새 메모</button>
               <button id="moveFolderMenuBtn" type="button" class="popover-item">폴더 이동</button>
+              <button id="archiveNoteBtn" type="button" class="popover-item">보관</button>
+              <button id="saveTemplateBtn" type="button" class="popover-item">템플릿으로 저장</button>
               <button id="copyTextBtn" type="button" class="popover-item">본문 텍스트 복사</button>
               <button id="shareTextBtn" type="button" class="popover-item">텍스트 공유</button>
               <button id="exportMdBtn" type="button" class="popover-item">Markdown (.md) 내보내기</button>
@@ -183,6 +217,15 @@
           </div>
         </div>
       </header>
+
+      <!-- Find in note -->
+      <div id="findBar" class="find-bar" role="search" hidden>
+        <input id="findInput" type="text" class="find-input" placeholder="메모에서 찾기" autocomplete="off" enterkeyhint="search" aria-label="메모에서 찾기" />
+        <span id="findCount" class="find-count" aria-live="polite">0 / 0</span>
+        <button id="findPrevBtn" type="button" class="icon-btn" title="이전 (Shift+Enter)" aria-label="이전 일치">↑</button>
+        <button id="findNextBtn" type="button" class="icon-btn" title="다음 (Enter)" aria-label="다음 일치">↓</button>
+        <button id="findCloseBtn" type="button" class="icon-btn" title="닫기 (Esc)" aria-label="찾기 닫기">✕</button>
+      </div>
 
       <!-- Scrollable Notion Page -->
       <main id="editorScroll" class="editor-scroll">
@@ -462,6 +505,34 @@
         <button id="folderPickerNewBtn" type="button" class="modal-btn primary">+ 새 폴더 만들어서 이동</button>
         <button id="folderPickerCancelBtn" type="button" class="modal-btn ghost">닫기</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Tag Manager Modal -->
+  <div id="tagManagerModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="tagManagerTitle">
+      <h2 id="tagManagerTitle" class="modal-title">태그 관리</h2>
+      <div id="tagManagerList" class="tag-manager-list"></div>
+      <div class="modal-actions">
+        <button id="tagManagerDeleteBtn" type="button" class="modal-btn danger" disabled>선택 태그 삭제</button>
+        <button id="tagManagerCloseBtn" type="button" class="modal-btn ghost">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Text Input Modal (template name, tag name) -->
+  <div id="inputModal" class="modal-backdrop input-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="inputModalTitle">
+      <h2 id="inputModalTitle" class="modal-title"></h2>
+      <p id="inputModalDesc" class="modal-desc"></p>
+      <form id="inputModalForm">
+        <input id="inputModalField" type="text" class="modal-input" list="inputModalSuggestions" autocomplete="off" />
+        <datalist id="inputModalSuggestions"></datalist>
+        <div class="modal-actions">
+          <button id="inputModalOkBtn" type="submit" class="modal-btn primary">확인</button>
+          <button id="inputModalCancelBtn" type="button" class="modal-btn ghost">취소</button>
+        </div>
+      </form>
     </div>
   </div>
 

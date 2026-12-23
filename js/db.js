@@ -66,6 +66,20 @@ export function deleteFolder(folderId) {
   return activeAdapter.deleteFolder(folderId);
 }
 
+/* ==================== TEMPLATES ==================== */
+
+export function getAllTemplates() {
+  return activeAdapter.getAllTemplates();
+}
+
+export function saveTemplate(template) {
+  return activeAdapter.saveTemplate(template);
+}
+
+export function deleteTemplate(templateId) {
+  return activeAdapter.deleteTemplate(templateId);
+}
+
 /* ==================== IMAGES ==================== */
 
 export function saveImageRecord(record) {
@@ -187,10 +201,11 @@ function serializeImageRecord(img, dataUrl) {
  * so large photo libraries never hold all binary blobs + Base64 strings in RAM at once.
  */
 export async function exportBackupStream(writeChunk) {
-  const [notes, folders, imageMetas] = await Promise.all([
+  const [notes, folders, imageMetas, customTemplates] = await Promise.all([
     activeAdapter.getAllNotes(),
     activeAdapter.getAllFolders(),
     activeAdapter.listImageMeta(),
+    activeAdapter.getAllTemplates(),
   ]);
 
   const header =
@@ -200,6 +215,8 @@ export async function exportBackupStream(writeChunk) {
     JSON.stringify(folders) +
     ',"notes":' +
     JSON.stringify(notes) +
+    ',"customTemplates":' +
+    JSON.stringify(customTemplates) +
     ',"images":[';
   await writeChunk(header);
 
@@ -219,10 +236,11 @@ export async function exportBackupStream(writeChunk) {
 }
 
 export async function exportBackupJSON() {
-  const [notes, folders, imageMetas] = await Promise.all([
+  const [notes, folders, imageMetas, customTemplates] = await Promise.all([
     activeAdapter.getAllNotes(),
     activeAdapter.getAllFolders(),
     activeAdapter.listImageMeta(),
+    activeAdapter.getAllTemplates(),
   ]);
   const serializedImages = [];
 
@@ -240,6 +258,7 @@ export async function exportBackupJSON() {
     exportedAt: new Date().toISOString(),
     folders,
     notes,
+    customTemplates,
     images: serializedImages,
   };
 }
@@ -272,10 +291,10 @@ export async function importBackupJSON(payload, mode = 'merge') {
     throw new Error('지원하지 않는 복원 모드입니다.');
   }
 
-  const { notes, folders, images, skippedNotes, skippedFolders, skippedImages } =
+  const { notes, folders, images, customTemplates, skippedNotes, skippedFolders, skippedImages } =
     validateBackupPayload(payload);
   const safe = await protectLocalImagesOnMerge(notes, images, mode);
-  await activeAdapter.importData(safe.notes, safe.images, mode, folders);
+  await activeAdapter.importData(safe.notes, safe.images, mode, folders, customTemplates);
 
   return {
     notesCount: notes.length,
@@ -290,12 +309,18 @@ export async function importBackupJSON(payload, mode = 'merge') {
 /**
  * Persists pre-validated notes, folders, and image blobs restored from a local folder backup.
  */
-export async function importFolderBackupData(notes, images, mode = 'merge', folders = []) {
+export async function importFolderBackupData(
+  notes,
+  images,
+  mode = 'merge',
+  folders = [],
+  templates = null
+) {
   if (mode !== 'merge' && mode !== 'replace') {
     throw new Error('지원하지 않는 복원 모드입니다.');
   }
   const safe = await protectLocalImagesOnMerge(notes, images, mode);
-  await activeAdapter.importData(safe.notes, safe.images, mode, folders);
+  await activeAdapter.importData(safe.notes, safe.images, mode, folders, templates);
   return {
     notesCount: notes.length,
     foldersCount: folders.length,

@@ -18,6 +18,7 @@ const MAX_NOTES = 10000;
 const MAX_FOLDERS = 500;
 const MAX_BLOCKS_PER_NOTE = 5000;
 const MAX_IMAGES = 5000;
+export const MAX_TEMPLATES = 200;
 export const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB decoded limit per image
 const MAX_IMAGE_BASE64_CHARS = Math.ceil(MAX_IMAGE_BYTES / 3) * 4;
 const MAX_IMAGE_DATA_URL_CHARS =
@@ -166,6 +167,32 @@ export function sanitizeFolder(raw, index = 0) {
   };
 }
 
+/**
+ * Custom note template: title, icon, cover, tags and non-image blocks only.
+ * Returns null when the record has no usable id or name.
+ */
+export function sanitizeTemplate(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
+  const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 40) : '';
+  if (!name) return null;
+  const note = sanitizeNote({
+    ...raw,
+    blocks: Array.isArray(raw.blocks) ? raw.blocks.filter((b) => b?.type !== 'image') : [],
+  });
+  return {
+    id: sanitizeSafeId(raw.id, 'tpl', 0),
+    name,
+    title: note.title,
+    icon: note.icon,
+    cover: note.cover,
+    tags: note.tags,
+    blocks: note.blocks,
+    createdAt: note.createdAt,
+    updatedAt: note.updatedAt,
+  };
+}
+
 export function sanitizeNote(raw) {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
@@ -224,6 +251,7 @@ export function sanitizeNote(raw) {
     tags: Array.from(tagsSet),
     pinned: Boolean(raw.pinned),
     trashed: Boolean(raw.trashed),
+    archived: raw.archived === true,
     blocks,
     createdAt,
     updatedAt,
@@ -341,6 +369,26 @@ function validateNotesEnvelope(payload) {
     throw new Error(`폴더 개수가 허용 한도(${MAX_FOLDERS}개)를 초과합니다.`);
   }
 
+  if (payload.customTemplates !== undefined && !Array.isArray(payload.customTemplates)) {
+    throw new Error('백업 파일의 템플릿 목록(customTemplates) 형식이 올바르지 않습니다.');
+  }
+  if (Array.isArray(payload.customTemplates) && payload.customTemplates.length > MAX_TEMPLATES) {
+    throw new Error(`템플릿 개수가 허용 한도(${MAX_TEMPLATES}개)를 초과합니다.`);
+  }
+
+  // `null` = backup predates templates, so a replace-restore must keep the local ones.
+  let customTemplates = null;
+  let skippedTemplates = 0;
+  if (Array.isArray(payload.customTemplates)) {
+    const byId = new Map();
+    for (const raw of payload.customTemplates) {
+      const clean = sanitizeTemplate(raw);
+      if (clean && !byId.has(clean.id)) byId.set(clean.id, clean);
+      else skippedTemplates++;
+    }
+    customTemplates = Array.from(byId.values());
+  }
+
   const folders = [];
   let skippedFolders = 0;
   const seenFolderIds = new Set();
@@ -368,7 +416,7 @@ function validateNotesEnvelope(payload) {
     throw new Error('복원할 수 있는 유효한 메모가 없습니다.');
   }
 
-  return { notes, folders, skippedNotes, skippedFolders };
+  return { notes, folders, skippedNotes, skippedFolders, customTemplates, skippedTemplates };
 }
 
 /**
@@ -376,7 +424,8 @@ function validateNotesEnvelope(payload) {
  * Throws a descriptive Korean error if the top-level structure is invalid.
  */
 export function validateBackupPayload(payload) {
-  const { notes, folders, skippedNotes, skippedFolders } = validateNotesEnvelope(payload);
+  const envelope = validateNotesEnvelope(payload);
+  const { notes, folders, skippedNotes, skippedFolders } = envelope;
 
   const images = [];
   let skippedImages = 0;
@@ -399,6 +448,8 @@ export function validateBackupPayload(payload) {
     skippedNotes,
     skippedFolders,
     skippedImages,
+    customTemplates: envelope.customTemplates,
+    skippedTemplates: envelope.skippedTemplates,
   };
 }
 
@@ -406,7 +457,8 @@ export function validateBackupPayload(payload) {
  * Validates a folder backup `notes.json` manifest (notes + image file descriptors).
  */
 export function validateFolderNotesManifest(payload) {
-  const { notes, folders, skippedNotes, skippedFolders } = validateNotesEnvelope(payload);
+  const envelope = validateNotesEnvelope(payload);
+  const { notes, folders, skippedNotes, skippedFolders } = envelope;
 
   const images = [];
   let skippedImages = 0;
@@ -453,6 +505,8 @@ export function validateFolderNotesManifest(payload) {
     skippedNotes,
     skippedFolders,
     skippedImages,
+    customTemplates: envelope.customTemplates,
+    skippedTemplates: envelope.skippedTemplates,
   };
 }
 

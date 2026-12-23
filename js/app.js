@@ -21,6 +21,8 @@ import {
   retryPersistentStorageOnInteraction,
 } from './persistence.js';
 import { scheduleLocalFileMirror } from './localFileBackup.js';
+import { FindInNote } from './findInNote.js';
+import { promptText } from './dialogs.js';
 
 const THEME_KEY = 'litememo_theme';
 const FONT_SIZE_KEY = 'litememo_font_size';
@@ -224,6 +226,7 @@ async function bootstrap() {
       foldersSection: document.getElementById('foldersSection'),
       foldersCollapseBtn: document.getElementById('foldersCollapseBtn'),
       addFolderBtn: document.getElementById('addFolderBtn'),
+      reorderFoldersBtn: document.getElementById('reorderFoldersBtn'),
       folderList: document.getElementById('folderList'),
       folderFormModal: document.getElementById('folderFormModal'),
       folderFormTitle: document.getElementById('folderFormTitle'),
@@ -284,7 +287,14 @@ async function bootstrap() {
   const templateGrid = document.getElementById('templateGrid');
   const openTemplateModal = () => {
     templateGrid.replaceChildren();
-    for (const tpl of NOTE_TEMPLATES) {
+    const customTemplates = store.templates.map((t) => ({
+      id: t.id,
+      icon: t.icon,
+      name: t.name,
+      desc: t.title || '내 템플릿',
+      custom: true,
+    }));
+    for (const tpl of [...NOTE_TEMPLATES, ...customTemplates]) {
       const card = document.createElement('button');
       card.type = 'button';
       card.className = 'template-card';
@@ -307,9 +317,72 @@ async function bootstrap() {
         showToast(`'${tpl.name}' 메모를 만들었습니다.`);
         setTimeout(() => document.getElementById('noteTitleInput')?.focus(), 60);
       });
-      templateGrid.appendChild(card);
+      if (!tpl.custom) {
+        templateGrid.appendChild(card);
+        continue;
+      }
+      const cell = document.createElement('div');
+      cell.className = 'template-cell';
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'template-delete-btn';
+      delBtn.textContent = '×';
+      delBtn.title = '템플릿 삭제';
+      delBtn.setAttribute('aria-label', `${tpl.name} 템플릿 삭제`);
+      delBtn.addEventListener('click', async () => {
+        if (!confirm(`'${tpl.name}' 템플릿을 삭제할까요?`)) return;
+        await store.deleteTemplate(tpl.id);
+        openTemplateModal();
+        showToast('템플릿을 삭제했습니다.');
+      });
+      cell.append(card, delBtn);
+      templateGrid.appendChild(cell);
     }
     templateModal.hidden = false;
+  };
+
+  const findInNote = new FindInNote({
+    bar: document.getElementById('findBar'),
+    input: document.getElementById('findInput'),
+    count: document.getElementById('findCount'),
+    prevBtn: document.getElementById('findPrevBtn'),
+    nextBtn: document.getElementById('findNextBtn'),
+    closeBtn: document.getElementById('findCloseBtn'),
+    scroller: document.getElementById('editorScroll'),
+    editorBody: document.getElementById('editorBody'),
+    titleInput: document.getElementById('noteTitleInput'),
+    blocksList: document.getElementById('blocksList'),
+  });
+  const openFind = () => {
+    if (sidebar.isOpen && window.innerWidth < 960) sidebar.close();
+    findInNote.open();
+  };
+  document.getElementById('findInNoteBtn').addEventListener('click', () => {
+    if (findInNote.isOpen()) findInNote.close();
+    else openFind();
+  });
+
+  /** Closes the top-most batch-2 overlay; returns true when something was closed. */
+  const closeExtraOverlay = () => {
+    const inputModal = document.getElementById('inputModal');
+    if (!inputModal.hidden) {
+      document.getElementById('inputModalCancelBtn').click();
+      return true;
+    }
+    if (!document.getElementById('tagManagerModal').hidden) {
+      sidebar.tagManager.close();
+      return true;
+    }
+    if (document.querySelector('.modal-backdrop:not([hidden])')) return false;
+    if (findInNote.isOpen()) {
+      findInNote.close();
+      return true;
+    }
+    if (sidebar.bulk.active && sidebar.isVisible()) {
+      sidebar.bulk.setActive(false);
+      return true;
+    }
+    return false;
   };
 
   document.getElementById('sidebarTemplateBtn')?.addEventListener('click', openTemplateModal);
@@ -352,9 +425,13 @@ async function bootstrap() {
   const moveFolderMenuBtn = document.getElementById('moveFolderMenuBtn');
   moreBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    const current = store.getActiveNote();
     if (moveFolderMenuBtn) {
-      moveFolderMenuBtn.hidden = Boolean(store.getActiveNote()?.trashed);
+      moveFolderMenuBtn.hidden = Boolean(current?.trashed);
     }
+    const archiveBtn = document.getElementById('archiveNoteBtn');
+    archiveBtn.hidden = Boolean(current?.trashed);
+    archiveBtn.textContent = current?.archived ? '보관 해제' : '보관';
     moreMenu.hidden = !moreMenu.hidden;
   });
   document.addEventListener('click', (e) => {
@@ -419,6 +496,43 @@ async function bootstrap() {
     if (note) downloadMarkdown(note);
   });
 
+  document.getElementById('archiveNoteBtn').addEventListener('click', async () => {
+    moreMenu.hidden = true;
+    const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+    const archive = !note.archived;
+    await store.setArchived([note.id], archive);
+    showToast(archive ? '메모를 보관함으로 옮겼습니다.' : '보관을 해제했습니다.');
+  });
+
+  document.getElementById('saveTemplateBtn').addEventListener('click', async () => {
+    moreMenu.hidden = true;
+    const note = store.getActiveNote();
+    if (!note) return;
+    const hasImages = note.blocks.some((b) => b.type === 'image');
+    const name = await promptText({
+      title: '템플릿으로 저장',
+      desc: hasImages
+        ? '제목·아이콘·커버·태그·본문 블록을 저장합니다. 사진은 템플릿에서 제외됩니다.'
+        : '제목·아이콘·커버·태그·본문 블록을 저장합니다.',
+      value: (note.title || '').trim().slice(0, 40),
+      placeholder: '템플릿 이름',
+      okLabel: '저장',
+    });
+    if (!name) return;
+    try {
+      const { skippedImages } = await store.saveActiveAsTemplate(name);
+      showToast(
+        skippedImages
+          ? `템플릿을 저장했습니다. (사진 ${skippedImages}장 제외)`
+          : '템플릿을 저장했습니다.'
+      );
+    } catch (err) {
+      console.error(err);
+      showToast(err?.message || '템플릿 저장에 실패했습니다.');
+    }
+  });
+
   document.getElementById('duplicateNoteBtn').addEventListener('click', async () => {
     moreMenu.hidden = true;
     await store.duplicateActiveNote();
@@ -447,7 +561,16 @@ async function bootstrap() {
 
   // Global keyboard shortcuts (Escape for modals, Ctrl/Cmd + S, Ctrl/Cmd + Z, Ctrl/Cmd + Shift + Z)
   document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+      if (!document.querySelector('.modal-backdrop:not([hidden])')) {
+        e.preventDefault();
+        openFind();
+      }
+      return;
+    }
     if (e.key === 'Escape') {
+      if (e.isComposing) return;
+      if (closeExtraOverlay()) return;
       const backupPasswordModal = document.getElementById('backupPasswordModal');
       if (backupPasswordModal && !backupPasswordModal.hidden && !sidebar.passwordModalBusy) {
         sidebar.closeBackupPasswordModal();
@@ -487,14 +610,14 @@ async function bootstrap() {
       // Allow native undo inside focused text inputs only if no block-level undo needed?
       // Actually intercept only when not inside search/tag input
       const tag = document.activeElement?.id;
-      if (tag === 'searchNotesInput' || tag === 'addTagInput') return;
+      if (['searchNotesInput', 'addTagInput', 'findInput', 'inputModalField'].includes(tag)) return;
       if (store.canUndo()) {
         e.preventDefault();
         store.undo();
       }
     } else if ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y') {
       const tag = document.activeElement?.id;
-      if (tag === 'searchNotesInput' || tag === 'addTagInput') return;
+      if (['searchNotesInput', 'addTagInput', 'findInput', 'inputModalField'].includes(tag)) return;
       if (store.canRedo()) {
         e.preventDefault();
         store.redo();
@@ -583,6 +706,7 @@ async function bootstrap() {
         editor.closeLightbox();
         return true;
       }
+      if (closeExtraOverlay()) return true;
       const backupPasswordModal = document.getElementById('backupPasswordModal');
       if (backupPasswordModal && !backupPasswordModal.hidden) {
         if (!sidebar.passwordModalBusy) sidebar.closeBackupPasswordModal();

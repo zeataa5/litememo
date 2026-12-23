@@ -33,6 +33,7 @@
  * @property {string[]} tags
  * @property {boolean} pinned
  * @property {boolean} trashed
+ * @property {boolean} [archived]
  * @property {NoteBlock[]} blocks
  * @property {number} createdAt
  * @property {number} updatedAt
@@ -68,7 +69,10 @@
  * @property {() => Promise<FolderRecord[]>} getAllFolders
  * @property {(folder: FolderRecord) => Promise<FolderRecord>} saveFolder
  * @property {(folderId: string) => Promise<void>} deleteFolder
- * @property {(notes: NoteRecord[], images: ImageRecord[], mode: 'merge' | 'replace', folders?: FolderRecord[]) => Promise<void>} importData
+ * @property {() => Promise<Object[]>} getAllTemplates
+ * @property {(template: Object) => Promise<Object>} saveTemplate
+ * @property {(templateId: string) => Promise<void>} deleteTemplate
+ * @property {(notes: NoteRecord[], images: ImageRecord[], mode: 'merge' | 'replace', folders?: FolderRecord[], templates?: Object[]|null) => Promise<void>} importData
  */
 
 export const REQUIRED_ADAPTER_METHODS = [
@@ -80,6 +84,9 @@ export const REQUIRED_ADAPTER_METHODS = [
   'getAllFolders',
   'saveFolder',
   'deleteFolder',
+  'getAllTemplates',
+  'saveTemplate',
+  'deleteTemplate',
   'saveImage',
   'getImage',
   'getImageUrl',

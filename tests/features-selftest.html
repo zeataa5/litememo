@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>RUNNING</title>
+</head>
+<body>
+  <pre id="output">Running LiteMemo feature self-tests…</pre>
+  <script type="module">
+    import {
+      splitHighlightSegments,
+      setHighlightedText,
+      findMatchRanges,
+      buildSearchSnippet,
+      tagQueryOf,
+    } from '../js/textHighlight.js';
+    import {
+      countTags,
+      renameTagInList,
+      removeTagsFromList,
+      reorderFolders,
+      isVisibleInView,
+    } from '../js/noteOps.js';
+    import {
+      sanitizeNote,
+      sanitizeTemplate,
+      validateBackupPayload,
+      validateFolderNotesManifest,
+    } from '../js/backupValidator.js';
+    import {
+      setStorageAdapter,
+      initStorage,
+      importBackupJSON,
+      exportBackupJSON,
+      exportBackupStream,
+    } from '../js/db.js';
+    import { createIndexedDbAdapter } from '../js/storage/indexedDbAdapter.js';
+    import { createCapacitorStorageAdapter } from '../js/storage/capacitorAdapter.js';
+
+    const lines = [];
+    let passed = 0;
+    let failed = 0;
+
+    function assert(cond, msg) {
+      if (!cond) throw new Error(msg || 'Assertion failed');
+    }
+    function same(a, b, msg) {
+      assert(JSON.stringify(a) === JSON.stringify(b), `${msg}: ${JSON.stringify(a)}`);
+    }
+    async function runTest(name, fn) {
+      try {
+        await fn();
+        passed += 1;
+        lines.push(`[PASS] ${name}`);
+      } catch (err) {
+        failed += 1;
+        lines.push(`[FAIL] ${name}: ${err?.message || err}`);
+      }
+    }
+
+    const note = (id, extra = {}) => ({
+      id, title: id, icon: '📝', cover: '', folderId: null, tags: [], pinned: false,
+      trashed: false, createdAt: 1, updatedAt: 2,
+      blocks: [{ id: 'b_' + id, type: 'paragraph', text: 'body ' + id }],
+      ...extra,
+    });
+    const template = (id, extra = {}) => ({
+      id, name: '주간 ' + id, title: 't', icon: '📝', cover: '', tags: ['a'],
+      blocks: [{ id: 'b', type: 'todo', text: 'x', checked: true }],
+      createdAt: 1, updatedAt: 2, ...extra,
+    });
+
+    async function main() {
+      await runTest('F1. search highlight: XSS-safe text nodes, regex chars, original offsets', () => {
+        const el = document.createElement('div');
+        const hostile = '<img src=x onerror=alert(1)> A+B a+b';
+        setHighlightedText(el, hostile, 'a+b');
+        assert(el.textContent === hostile, 'text must be preserved exactly');
+        assert(!el.querySelector('img'), 'markup must never be parsed');
+        same([...el.querySelectorAll('mark.search-highlight')].map((m) => m.textContent), ['A+B', 'a+b'], 'marks');
+        setHighlightedText(el, hostile, '<img');
+        assert(!el.querySelector('img') && el.querySelector('mark').textContent === '<img', 'markup query');
+        same(findMatchRanges('İstanbul abc', 'abc'), [[9, 12]], 'offsets survive case-folding');
+        same(splitHighlightSegments('abc', ''), [{ text: 'abc', match: false }], 'empty query');
+        same(findMatchRanges('', 'a'), [], 'empty text');
+      });
+
+      await runTest('F1. search snippet and #tag query', () => {
+        assert(tagQueryOf('#업무') === '업무' && tagQueryOf(' abc ') === 'abc', 'tag query');
+        const n = note('n', { blocks: [{ text: 'first' }, { type: 'toggle', text: 'x', detail: 'y'.repeat(50) + ' needle end' }] });
+        const snippet = buildSearchSnippet(n, 'NEEDLE');
+        assert(snippet.startsWith('…') && snippet.includes('needle end'), `snippet: ${snippet}`);
+        assert(buildSearchSnippet(n, 'absent') === null, 'no match -> null');
+      });
+
+      await runTest('F2. folder reorder renumbers, respects edges and does not mutate', () => {
+        const folders = [{ id: 'a', order: 0 }, { id: 'b', order: 0 }, { id: 'c', order: 5 }];
+        const res = reorderFolders(folders, 'c', -1, 99);
+        same(res.folders.map((f) => [f.id, f.order]), [['a', 0], ['c', 1], ['b', 2]], 'order');
+        same(res.changed.map((f) => [f.id, f.updatedAt]), [['c', 99], ['b', 99]], 'changed');
+        same(folders.map((f) => f.order), [0, 0, 5], 'input untouched');
+        assert(reorderFolders(folders, 'a', -1) === null, 'top edge');
+        assert(reorderFolders(folders, 'c', 1) === null, 'bottom edge');
+        assert(reorderFolders(folders, 'zz', 1) === null, 'unknown');
+      });
+
+      await runTest('F2. tag rename merges duplicates, bulk delete, counts', () => {
+        same(renameTagInList(['a', 'b', 'c'], 'a', 'c'), ['c', 'b'], 'merge');
+        same(renameTagInList(['a'], 'a', 'z'), ['z'], 'rename');
+        assert(renameTagInList(['a'], 'x', 'z') === null, 'unaffected');
+        assert(renameTagInList(['a'], 'a', '') === null, 'empty target');
+        same(removeTagsFromList(['a', 'b', 'c'], ['a', 'c']), ['b'], 'remove');
+        assert(removeTagsFromList(['b'], ['a']) === null, 'unaffected remove');
+        same(countTags([{ tags: ['x', 'y'] }, { tags: ['x', 'x'] }]), [{ name: 'x', count: 2 }, { name: 'y', count: 1 }], 'counts');
+      });
+
+      await runTest('F3. archive visibility and archived field backward compatibility', () => {
+        const a = { archived: true, trashed: false };
+        assert(!isVisibleInView(a, null) && !isVisibleInView(a, 'tag') && !isVisibleInView(a, '__pinned__'), 'hidden');
+        assert(isVisibleInView(a, '__archive__'), 'archive view');
+        assert(!isVisibleInView({ archived: true, trashed: true }, '__archive__'), 'trashed not in archive');
+        assert(isVisibleInView({ trashed: true }, '__trash__'), 'trash view');
+        assert(sanitizeNote(note('n')).archived === false, 'legacy note defaults false');
+        assert(sanitizeNote(note('n', { archived: true })).archived === true, 'preserved');
+        assert(sanitizeNote(note('n', { archived: 'yes' })).archived === false, 'non-boolean rejected');
+      });
+
+      await runTest('F3. customTemplates validation: images stripped, hostile input, legacy backups', () => {
+        const clean = sanitizeTemplate(template('t"1', {
+          cover: 'url(evil)', blocks: [{ type: 'image', imageId: 'i' }, { type: 'script', text: 'hi' }],
+        }));
+        assert(/^[a-zA-Z0-9_-]+$/.test(clean.id) && clean.cover === '', 'id/cover');
+        same(clean.blocks.map((b) => b.type), ['paragraph'], 'blocks');
+        assert(sanitizeTemplate(template('t', { name: '  ' })) === null, 'blank name');
+        const legacy = validateBackupPayload({ app: 'LiteMemo', version: 1, notes: [note('n')] });
+        assert(legacy.customTemplates === null && legacy.notes[0].archived === false, 'legacy');
+        const payload = { app: 'LiteMemo', version: 1, notes: [note('n')], customTemplates: [template('a'), template('a'), null] };
+        for (const validate of [validateBackupPayload, validateFolderNotesManifest]) {
+          const res = validate(payload);
+          assert(res.customTemplates.length === 1 && res.skippedTemplates === 2, 'dedupe/skip');
+        }
+        let threw = false;
+        try { validateBackupPayload({ notes: [], customTemplates: 'x' }); } catch { threw = true; }
+        assert(threw, 'non-array must throw');
+      });
+
+      await runTest('F3. IndexedDB v3 upgrade, export/import of templates and archived (merge + replace)', async () => {
+        const dbName = 'LiteMemoFeatureTest_' + Date.now();
+        await new Promise((ok, fail) => {
+          const req = indexedDB.open(dbName, 3);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            db.createObjectStore('notes', { keyPath: 'id' }).put(note('old'));
+            db.createObjectStore('images', { keyPath: 'id' }).createIndex('noteId', 'noteId');
+            db.createObjectStore('image_meta', { keyPath: 'id' });
+            db.createObjectStore('folders', { keyPath: 'id' });
+          };
+          req.onsuccess = () => { req.result.close(); ok(); };
+          req.onerror = () => fail(req.error);
+        });
+        const adapter = createIndexedDbAdapter({ dbName });
+        setStorageAdapter(adapter);
+        await initStorage();
+        assert((await adapter.getAllNotes()).length === 1, 'v3 data survives upgrade');
+        await adapter.saveTemplate(template('local'));
+        await importBackupJSON({ app: 'LiteMemo', version: 1, notes: [note('n', { archived: true })], customTemplates: [template('imported')] }, 'merge');
+        assert((await adapter.getNote('n')).archived === true, 'archived restored');
+        same((await adapter.getAllTemplates()).map((t) => t.id).sort(), ['imported', 'local'], 'merge keeps local');
+
+        const exported = await exportBackupJSON();
+        let streamed = '';
+        await exportBackupStream((c) => { streamed += c; });
+        for (const backup of [exported, JSON.parse(streamed)]) {
+          assert(backup.customTemplates.length === 2, 'templates exported');
+          assert(backup.notes.find((x) => x.id === 'n').archived === true, 'archived exported');
+        }
+        await importBackupJSON({ app: 'LiteMemo', version: 1, notes: [note('z')] }, 'replace');
+        assert((await adapter.getAllTemplates()).length === 2, 'legacy replace keeps templates');
+        await importBackupJSON({ app: 'LiteMemo', version: 1, notes: [note('z')], customTemplates: [template('only')] }, 'replace');
+        same((await adapter.getAllTemplates()).map((t) => t.id), ['only'], 'replace swaps templates');
+        await adapter.deleteTemplate('only');
+        assert((await adapter.getAllTemplates()).length === 0, 'delete');
+        (await adapter.openDB()).close();
+        indexedDB.deleteDatabase(dbName);
+      });
+
+      await runTest('F3. Capacitor adapter migrates `archived` column and binds matching params', async () => {
+        const executed = [];
+        const calls = [];
+        const sqlite = {
+          createConnection: async () => {},
+          open: async () => {},
+          execute: async ({ statements }) => executed.push(statements),
+          query: async ({ statement }) =>
+            statement.startsWith('PRAGMA') ? { values: [{ name: 'folder_id' }] }
+              : statement.includes('FROM templates') ? { values: [{ data_json: JSON.stringify(template('t')) }, { data_json: '{bad' }] }
+                : { values: [] },
+          run: async (args) => calls.push(args),
+          executeSet: async ({ set }) => calls.push(...set),
+        };
+        const fs = { mkdir: async () => {} };
+        const adapter = createCapacitorStorageAdapter({ capacitor: {}, sqlite, filesystem: fs });
+        await adapter.init();
+        assert(executed.some((s) => s.includes('ADD COLUMN archived')), 'migration');
+        await adapter.saveNote(note('n', { archived: true }));
+        await adapter.saveTemplate(template('t'));
+        await adapter.importData([note('m')], [], 'replace', [], [template('u')]);
+        for (const { statement, values } of calls) {
+          assert((statement.match(/\?/g) || []).length === values.length, `param count: ${statement}`);
+        }
+        assert(calls[0].values[11] === 1, 'archived bound');
+        assert(calls.some((c) => c.statement === 'DELETE FROM templates'), 'replace clears templates');
+        assert((await adapter.getAllTemplates()).length === 1, 'corrupted row skipped');
+      });
+
+      await runTest('UI smoke (index.html): highlight, find-in-note, archive, templates, bulk, tags, folder order', uiSmoke);
+
+      lines.push('');
+      lines.push(`Passed: ${passed}, Failed: ${failed}`);
+      document.getElementById('output').textContent = lines.join('\n');
+      document.title = failed === 0 ? 'PASS' : 'FAIL';
+      await sendReport();
+    }
+
+    async function until(fn, msg) {
+      for (let i = 0; i < 200; i++) {
+        const value = fn();
+        if (value) return value;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out: ${msg}`);
+    }
+
+    async function uiSmoke() {
+      const frame = document.createElement('iframe');
+      frame.style.cssText = 'width:1200px;height:800px';
+      frame.src = '../index.html';
+      await new Promise((ok) => {
+        frame.onload = ok;
+        document.body.appendChild(frame);
+      });
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      const errors = [];
+      win.addEventListener('error', (e) => errors.push(e.message));
+      win.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason)));
+      win.confirm = () => true;
+      const $ = (id) => doc.getElementById(id);
+      const all = (sel) => [...doc.querySelectorAll(sel)];
+      const type = (el, value) => {
+        el.value = value;
+        el.dispatchEvent(new win.Event('input', { bubbles: true }));
+      };
+      const key = (el, k, extra = {}) =>
+        el.dispatchEvent(new win.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...extra }));
+      // Same module instance as the app inside the frame.
+      const probe = doc.createElement('script');
+      probe.type = 'module';
+      probe.src = './tests/expose-store.js';
+      doc.body.appendChild(probe);
+      const store = await until(() => win.__testStore, 'store probe');
+      await until(() => all('.note-list-item').length === 2, 'sample notes');
+
+      type($('searchNotesInput'), '체크');
+      await until(() => all('.note-list-item mark.search-highlight').length > 0, 'list highlight');
+      type($('searchNotesInput'), '#업무');
+      await until(() => all('.note-item-tag mark').length === 1, '#tag search');
+      type($('searchNotesInput'), '');
+
+      const before = JSON.stringify(store.getActiveNote().blocks);
+      key(doc.body, 'f', { ctrlKey: true });
+      assert(!$('findBar').hidden, 'Ctrl+F opens find bar');
+      type($('findInput'), '저장');
+      const total = Number($('findCount').textContent.split('/')[1]);
+      assert(total >= 2, `match count: ${$('findCount').textContent}`);
+      key($('findInput'), 'Enter');
+      assert($('findCount').textContent === `2 / ${total}`, 'next');
+      key($('findInput'), 'Enter', { shiftKey: true });
+      assert($('findCount').textContent === `1 / ${total}`, 'prev');
+      assert(all('.find-match-active').length === 1, 'active block class');
+      if (win.CSS.highlights) assert(win.CSS.highlights.get('find-results').size === total, 'CSS highlights');
+      assert(!doc.querySelector('#editorBody mark'), 'no <mark> in editor');
+      assert(JSON.stringify(store.getActiveNote().blocks) === before, 'note data untouched');
+      key($('findInput'), 'Escape');
+      assert($('findBar').hidden && !doc.querySelector('.find-mirror, .find-match'), 'Esc clears');
+
+      $('moreMenuBtn').click();
+      $('saveTemplateBtn').click();
+      await until(() => !$('inputModal').hidden, 'template name modal');
+      type($('inputModalField'), '<b>내 템플릿</b>');
+      $('inputModalOkBtn').click();
+      await until(() => store.templates.length === 1, 'template saved');
+      $('sidebarTemplateBtn').click();
+      assert(all('.template-card').length === 5 && !doc.querySelector('#templateGrid b'), '4 + 1 cards, escaped');
+      all('.template-cell .template-card')[0].click();
+      await until(() => all('.note-list-item').length === 3, 'note from template');
+
+      const archivedId = store.activeNoteId;
+      $('moreMenuBtn').click();
+      $('archiveNoteBtn').click();
+      await until(() => all('.note-list-item').length === 2, 'archived note hidden');
+      await until(() => doc.querySelector('.chip-archive .chip-count').textContent === '1', 'badge');
+      assert(doc.querySelector('.chip-archive .chip-count').textContent === '1', 'archive badge');
+      doc.querySelector('.chip-archive').click();
+      assert(all('.note-list-item').length === 1, 'archive view');
+      $('selectModeBtn').click();
+      $('bulkSelectAllBtn').click();
+      assert($('bulkCount').textContent === '1개 선택', 'select all');
+      $('bulkArchiveBtn').click();
+      await until(() => $('bulkBar').hidden, 'bulk done');
+      assert(!store.notes.find((n) => n.id === archivedId).archived, 'bulk unarchive');
+      store.setFilterTag(null);
+
+      $('selectModeBtn').click();
+      $('bulkSelectAllBtn').click();
+      $('bulkTagBtn').click();
+      await until(() => !$('inputModal').hidden, 'tag modal');
+      type($('inputModalField'), '#일괄');
+      $('inputModalOkBtn').click();
+      await until(() => store.notes.filter((n) => n.tags.includes('일괄')).length === 3, 'bulk tag');
+      await until(() => !store.dirty && $('bulkBar').hidden, 'bulk done');
+
+      assert((await store.renameTag('일괄', '업무')) === 3, 'rename count');
+      assert(store.notes.every((n) => n.tags.filter((t) => t === '업무').length === 1), 'merged');
+      doc.querySelector('.chip-manage').click();
+      const row = all('.tag-manager-row').find((r) => r.textContent.includes('#업무'));
+      row.querySelector('input').click();
+      $('tagManagerDeleteBtn').click();
+      await until(() => store.notes.every((n) => !n.tags.includes('업무')), 'tag delete');
+      $('tagManagerCloseBtn').click();
+
+      await store.createFolder({ name: 'A' });
+      await store.createFolder({ name: 'B' });
+      $('reorderFoldersBtn').click();
+      doc.querySelector('[aria-label="B 폴더 위로 이동"]').click();
+      // The sidebar re-renders only after every changed folder has been written.
+      await until(() => all('#folderList .folder-item-name')[1]?.textContent === 'B', 'folder moved');
+      await store.reloadFromDB();
+      same(store.folders.map((f) => f.name), ['B', 'A'], 'order persisted');
+
+      $('selectModeBtn').click();
+      $('bulkSelectAllBtn').click();
+      $('bulkTrashBtn').click();
+      await until(() => store.notes.filter((n) => n.trashed).length === 3, 'bulk trash');
+      assert(!store.getActiveNote().trashed, 'another note becomes active');
+      store.setFilterTag('__trash__');
+      $('selectModeBtn').click();
+      $('bulkSelectAllBtn').click();
+      $('bulkDeleteBtn').click();
+      await until(() => store.notes.every((n) => !n.trashed), 'bulk permanent delete');
+
+      same(errors, [], 'runtime errors');
+      frame.remove();
+    }
+
+    // Automated runs (scripts/run-tests.mjs) add ?reportToken=; manual opens send nothing.
+    async function sendReport() {
+      const token = new URLSearchParams(location.search).get('reportToken');
+      if (!token) return;
+      const results = lines.filter((l) => l.startsWith('['));
+      await fetch(`/__test_report?reportToken=${encodeURIComponent(token)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passed, failed, total: passed + failed, results }),
+      });
+    }
+
+    main().catch((err) => {
+      lines.push(`[FAIL] Fatal error: ${err?.message || err}`);
+      failed += 1;
+      sendReport();
+    });
+  </script>
+</body>
+</html>
