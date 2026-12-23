@@ -45,7 +45,7 @@ import { countTags } from './noteOps.js';
 import { buildSearchSnippet, setHighlightedText, tagQueryOf } from './textHighlight.js';
 import { trashDaysLeft } from './noteOps.js';
 import { LOCKED_LABEL, isNoteHidden } from './pinLock.js';
-import { ensureUnlocked } from './pinUi.js';
+import { confirmPin, ensureUnlocked } from './pinUi.js';
 
 const FOLDERS_COLLAPSED_KEY = 'litememo_folders_collapsed';
 const FOLDER_ICONS = ['📁', '💼', '🏠', '📚', '💡', '🛒', '✈️', '🎯', '❤️', '🔧', '🗓️', '🗂️'];
@@ -306,6 +306,14 @@ export class SidebarDrawer {
         const status = await getLinkedFolderStatus();
         if (!status.supported) return;
         if (!status.linked) {
+          // The folder receives plaintext copies of every note, locked ones included.
+          if (store.notes.some(isNoteHidden)) {
+            const proceed =
+              confirm(
+                '잠긴 메모가 있습니다. 폴더 자동 백업에는 잠긴 메모의 본문이 암호화 없이 그대로 동기화됩니다. 계속할까요?'
+              ) && (await confirmPin('폴더 자동 백업을 연결하려면 PIN을 입력하세요.'));
+            if (!proceed) return;
+          }
           const res = await linkLocalBackupFolder({
             onExistingBackup: async ({ name }) => {
               const choice = await this.promptFolderBackupConflict(name);
@@ -684,6 +692,12 @@ export class SidebarDrawer {
   }
 
   async executeJsonBackup({ encrypt = false, password = '' } = {}) {
+    if (
+      store.notes.some(isNoteHidden) &&
+      !(await confirmPin('잠긴 메모가 포함된 백업입니다. PIN을 입력하세요.'))
+    ) {
+      return;
+    }
     if (
       !encrypt &&
       store.notes.some((n) => n.locked) &&

@@ -42,19 +42,19 @@ function linkableTexts(note) {
 }
 
 /**
- * Notes linking to `target`: `[{ note, snippet }]`. `snippet` is null for notes whose body
- * must stay private (`isHidden`).
+ * Notes linking to `target`: `[{ note, snippet }]`. Bodies of `isHidden` notes are never read,
+ * so creating a title cannot reveal what a locked note refers to.
  */
 export function findBacklinks(notes, target, isHidden = () => false) {
   if (!target || !(target.title || '').trim()) return [];
   const resolve = createTitleResolver(notes);
   const result = [];
   for (const note of notes || []) {
-    if (note.id === target.id || note.trashed) continue;
+    if (note.id === target.id || note.trashed || isHidden(note)) continue;
     for (const text of linkableTexts(note)) {
       if (!extractWikiLinks(text).some((t) => resolve(t)?.id === target.id)) continue;
       const line = text.split('\n').find((l) => extractWikiLinks(l).length) || text;
-      result.push({ note, snippet: isHidden(note) ? null : line.trim().slice(0, 80) });
+      result.push({ note, snippet: line.trim().slice(0, 80) });
       break;
     }
   }

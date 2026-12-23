@@ -325,8 +325,9 @@ export async function importBackupJSON(payload, mode = 'merge') {
     notes, folders, images, customTemplates, pinLock, skippedNotes, skippedFolders, skippedImages,
   } = validateBackupPayload(payload);
   const safe = await protectLocalDataOnMerge(notes, images, mode);
-  await restorePinLock(pinLock, mode);
   await activeAdapter.importData(safe.notes, safe.images, mode, folders, customTemplates);
+  // Only after the data landed, so a failed restore leaves the local PIN alone.
+  await restorePinLock(pinLock, mode);
 
   return {
     notesCount: notes.length,
@@ -353,8 +354,8 @@ export async function importFolderBackupData(
     throw new Error('지원하지 않는 복원 모드입니다.');
   }
   const safe = await protectLocalDataOnMerge(notes, images, mode);
-  await restorePinLock(pinLock, mode);
   await activeAdapter.importData(safe.notes, safe.images, mode, folders, templates);
+  await restorePinLock(pinLock, mode);
   return {
     notesCount: notes.length,
     foldersCount: folders.length,

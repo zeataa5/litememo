@@ -149,6 +149,21 @@ export async function changePin() {
   });
 }
 
+/** One-off PIN check for actions such as backups; it never unlocks any note. */
+export async function confirmPin(desc) {
+  const pinLock = await getPinLock();
+  if (!pinLock) {
+    alert('저장된 PIN 정보가 없습니다. 잠긴 메모를 먼저 열어 새 PIN을 설정해 주세요.');
+    return false;
+  }
+  return openPinModal({
+    title: 'PIN 확인',
+    desc,
+    fields: ['current'],
+    onSubmit: (values) => checkPin(values.current, pinLock),
+  });
+}
+
 function markUnlocked(notes) {
   for (const note of notes) unlockedNoteIds.add(note.id);
   store.emit('active-note-changed');

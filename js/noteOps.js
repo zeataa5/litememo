@@ -68,10 +68,13 @@ export function isVisibleInView(note, filterTag) {
 export const TRASH_RETENTION_DAYS = 30;
 const DAY_MS = 86400000;
 
-/** Gives a trashed note a `deletedAt` when it lacks one; true when the note changed. */
+/**
+ * Gives a trashed note a `deletedAt` when it lacks one; true when the note changed.
+ * Notes trashed before the field existed start their 30 days now, so an upgrade deletes nothing.
+ */
 export function ensureDeletedAt(note, now = Date.now()) {
   if (!note?.trashed || Number(note.deletedAt) > 0) return false;
-  note.deletedAt = Number(note.updatedAt) || now;
+  note.deletedAt = now;
   return true;
 }
 

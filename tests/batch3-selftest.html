@@ -14,7 +14,7 @@
     import { validateBackupPayload, validateFolderNotesManifest, sanitizeNote } from '../js/backupValidator.js';
     import { isNoteHidden, unlockedNoteIds } from '../js/pinLock.js';
     import { noteToMarkdown } from '../js/store.js';
-    import { setStorageAdapter, initStorage, importBackupJSON, exportBackupJSON, exportBackupStream, getPinLock, savePinLock } from '../js/db.js';
+    import { setStorageAdapter, initStorage, importBackupJSON, importFolderBackupData, exportBackupJSON, exportBackupStream, getPinLock, savePinLock } from '../js/db.js';
     import { createIndexedDbAdapter } from '../js/storage/indexedDbAdapter.js';
     import { createCapacitorStorageAdapter } from '../js/storage/capacitorAdapter.js';
 
@@ -104,7 +104,10 @@
         ];
         assert(createTitleResolver(notes)('PLAN') === target, 'case-insensitive skips trash');
         const links = findBacklinks(notes, target, isNoteHidden);
-        same(links.map((l) => [l.note.id, l.snippet]), [['a', 'see [[plan]] now'], ['secret', null]], 'backlinks');
+        same(links.map((l) => l.note.id), ['a'], 'locked note excluded');
+        unlockedNoteIds.add('secret');
+        same(findBacklinks(notes, target, isNoteHidden).map((l) => l.note.id), ['a', 'secret'], 'included once unlocked');
+        unlockedNoteIds.delete('secret');
       });
 
       await runTest('B3-F4. trash retention: 29 days kept, 31 days purged, backfill and backup', () => {
@@ -116,7 +119,8 @@
         assert(!isTrashExpired({ trashed: false, deletedAt: 1 }, now), 'not trashed');
         assert(trashDaysLeft({ deletedAt: now - 29 * day }, now) === 1, 'days left');
         const legacy = { trashed: true, updatedAt: 5 };
-        assert(ensureDeletedAt(legacy, now) && legacy.deletedAt === 5, 'backfill');
+        assert(ensureDeletedAt(legacy, now) && legacy.deletedAt === now, 'backfill starts now');
+        assert(!isTrashExpired(legacy, now + 29 * day) && isTrashExpired(legacy, now + 30 * day), 'grace period');
         assert(sanitizeNote(note('n', { trashed: true, deletedAt: 123 })).deletedAt === 123, 'preserved');
         assert(!('deletedAt' in sanitizeNote(note('n', { deletedAt: 123 }))), 'only when trashed');
       });
@@ -175,6 +179,18 @@
         await importBackupJSON({ ...base, pinLock: other, notes: [note('s')] }, 'merge');
         same(await getPinLock(), pinLock, 'merge keeps local PIN');
         assert((await adapter.getNote('s')).locked === true, 'merge cannot unlock');
+        const realImport = adapter.importData;
+        adapter.importData = async () => { throw new Error('disk full'); };
+        for (const restore of [
+          () => importBackupJSON({ ...base, pinLock: other, notes: [note('s')] }, 'replace'),
+          () => importFolderBackupData([note('s')], [], 'replace', [], null, other),
+        ]) {
+          let threw = false;
+          try { await restore(); } catch { threw = true; }
+          assert(threw, 'import failure surfaces');
+          same(await getPinLock(), pinLock, 'failed restore keeps local PIN');
+        }
+        adapter.importData = realImport;
         await importBackupJSON({ ...base, pinLock: other, notes: [note('s')] }, 'replace');
         same(await getPinLock(), other, 'replace adopts backup PIN');
 
@@ -364,8 +380,45 @@
       assert(store.getFilteredNotes().length === 0, 'body not searchable');
       store.setSearchQuery('');
       await store.selectNote(targetId);
-      assert($('backlinksList').textContent.includes('🔒 잠긴 메모') && !$('backlinksList').textContent.includes('비밀'), 'backlink private');
+      assert($('backlinksPanel').hidden && !$('backlinksList').textContent, 'no backlink from a locked note');
       await store.selectNote(sourceId);
+      assert($('pageIconBtn').disabled && $('coverCycleBtn').disabled && $('pageFolderBtn').disabled && $('addTagInput').hidden, 'meta controls locked');
+
+      // One-off PIN confirmation: cancel / wrong PIN block, success unlocks nothing.
+      const { confirmPin, unlockedNoteIds: unlocked } = await until(() => win.__testPin, 'pin probe');
+      let outcome = confirmPin('test');
+      await until(() => !$('pinModal').hidden, 'confirm modal');
+      $('pinModalCancelBtn').click();
+      assert((await outcome) === false, 'cancel blocks');
+      outcome = confirmPin('test');
+      await until(() => !$('pinModal').hidden, 'confirm modal');
+      type($('pinCurrentInput'), '1111');
+      submit('pinModalForm');
+      await until(() => !$('pinModalError').hidden, 'wrong PIN blocks');
+      type($('pinCurrentInput'), '2580');
+      submit('pinModalForm');
+      assert((await outcome) === true && unlocked.size === 0, 'confirmed without unlocking');
+
+      // JSON backup needs the PIN first.
+      let downloads = 0;
+      const realClick = win.HTMLAnchorElement.prototype.click;
+      win.HTMLAnchorElement.prototype.click = () => { downloads += 1; };
+      for (const button of ['backupPasswordPlainBtn']) {
+        $('backupJsonBtn').click();
+        $(button).click();
+        await until(() => !$('pinModal').hidden, 'backup asks for PIN');
+        $('pinModalCancelBtn').click();
+        await new Promise((r) => setTimeout(r, 200));
+        assert(downloads === 0, 'cancel blocks backup');
+        $('backupJsonBtn').click();
+        $(button).click();
+        await until(() => !$('pinModal').hidden, 'backup asks for PIN');
+        type($('pinCurrentInput'), '2580');
+        submit('pinModalForm');
+        await until(() => downloads === 1, 'backup after PIN');
+        assert(unlocked.size === 0, 'backup unlocks nothing');
+      }
+      win.HTMLAnchorElement.prototype.click = realClick;
       $('moreMenuBtn').click();
       $('trashNoteBtn').click();
       await until(() => !$('pinModal').hidden, 'delete needs PIN');
@@ -406,6 +459,16 @@
       assert(!app.doc.getElementById('lockScreen').hidden, 'locked again after restart');
       reloaded.setFilterTag('__trash__');
       assert(app.doc.querySelector('.is-expiry').textContent === '1일 후 자동 삭제', 'days left badge');
+
+      // Upgrade: trash written before `deletedAt` existed survives the first run with 30 days.
+      const old = Date.now() - 100 * 86400000;
+      setStorageAdapter(createIndexedDbAdapter());
+      await initStorage();
+      await saveNote(note('legacy_trash', { trashed: true, createdAt: old, updatedAt: old }));
+      app.frame.remove();
+      app = await openApp(errors);
+      const legacy = app.store.notes.find((n) => n.id === 'legacy_trash');
+      assert(legacy && Date.now() - legacy.deletedAt < 60000, 'legacy trash kept with a fresh grace period');
 
       same(errors, [], 'runtime errors');
       app.frame.remove();

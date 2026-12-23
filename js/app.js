@@ -468,7 +468,7 @@ async function bootstrap() {
     e.stopPropagation();
     const current = store.getActiveNote();
     if (moveFolderMenuBtn) {
-      moveFolderMenuBtn.hidden = Boolean(current?.trashed);
+      moveFolderMenuBtn.hidden = !canEditNote(current);
     }
     const archiveBtn = document.getElementById('archiveNoteBtn');
     archiveBtn.hidden = Boolean(current?.trashed);

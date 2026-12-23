@@ -139,7 +139,7 @@ export class BlockEditor {
     this.el.pageFolderBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
       const note = store.getActiveNote();
-      if (!note || note.trashed) return;
+      if (!canEditNote(note)) return;
       this.callbacks.onOpenFolderPicker?.(note.id);
     });
 
@@ -148,6 +148,7 @@ export class BlockEditor {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter' || e.key === ',') {
         e.preventDefault();
+        if (!canEditNote(store.getActiveNote())) return;
         const val = this.el.tagInput.value.trim();
         if (val && store.addTagToActive(val)) {
           this.el.tagInput.value = '';
@@ -160,7 +161,7 @@ export class BlockEditor {
 
     this.el.tagInput.addEventListener('blur', () => {
       const val = this.el.tagInput.value.trim();
-      if (val && store.addTagToActive(val)) {
+      if (val && canEditNote(store.getActiveNote()) && store.addTagToActive(val)) {
         this.el.tagInput.value = '';
         this.renderTags();
       }
@@ -334,7 +335,7 @@ export class BlockEditor {
       this.el.pageFolderName.textContent = folder ? folder.name : '미분류';
     }
     btn.classList.toggle('has-folder', Boolean(folder));
-    btn.disabled = Boolean(note.trashed);
+    btn.disabled = !canEditNote(note);
   }
 
   renderTags() {
@@ -354,7 +355,7 @@ export class BlockEditor {
       textEl.textContent = tag;
       chip.append(hashEl, textEl);
 
-      if (!note.trashed) {
+      if (canEditNote(note)) {
         const removeBtn = document.createElement('button');
         removeBtn.type = 'button';
         removeBtn.className = 'tag-remove';
@@ -374,7 +375,10 @@ export class BlockEditor {
       container.appendChild(chip);
     }
 
-    this.el.tagInput.hidden = Boolean(note.trashed);
+    this.el.tagInput.hidden = !canEditNote(note);
+    if (this.el.tagInput.hidden) this.el.tagInput.value = '';
+    this.el.iconBtn.disabled = !canEditNote(note);
+    this.el.coverBtn.disabled = !canEditNote(note);
   }
 
   renderFooterStats() {
@@ -1047,7 +1051,7 @@ export class BlockEditor {
         title.textContent = `${source.icon || '📝'} ${source.title || '제목 없음'}`;
         const text = document.createElement('span');
         text.className = 'backlink-snippet';
-        text.textContent = snippet ?? LOCKED_LABEL;
+        text.textContent = snippet;
         btn.append(title, text);
         btn.addEventListener('click', () => store.selectNote(source.id));
         return btn;
@@ -1808,7 +1812,7 @@ export class BlockEditor {
 
   toggleIconPopover() {
     const note = store.getActiveNote();
-    if (!note || note.trashed) return;
+    if (!canEditNote(note)) return;
     const pop = this.el.iconPopover;
     if (!pop.hidden) {
       pop.hidden = true;
@@ -1831,7 +1835,7 @@ export class BlockEditor {
 
   cycleCover() {
     const note = store.getActiveNote();
-    if (!note || note.trashed) return;
+    if (!canEditNote(note)) return;
     const curIdx = COVER_PRESETS.findIndex((c) => c.id === (note.cover || ''));
     const next = COVER_PRESETS[(curIdx + 1) % COVER_PRESETS.length];
     store.updateActiveMeta({ cover: next.id });
