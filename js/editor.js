@@ -9,15 +9,22 @@
  */
 
 import { createBlock, countChecklistStats, store } from './store.js';
-import { getImageRecord, getImageUrl, saveImageRecord, cleanupOrphanImages } from './db.js';
+import { getImageUrl, saveImageRecord, cleanupOrphanImages } from './db.js';
+import { hasInlineFormat, renderInline, sourceOffsetAtPoint, toggleWrap } from './inlineFormat.js';
+import { createTitleResolver, findBacklinks } from './wikiLink.js';
+import { LOCKED_LABEL, canEditNote, isNoteHidden } from './pinLock.js';
+import { ensureUnlocked } from './pinUi.js';
+import { LightboxGallery } from './lightboxGallery.js';
 import { ALLOWED_BLOCK_TYPES } from './backupValidator.js';
 import { compressImageToWebP, formatBytes } from './imageCompressor.js';
-import { shareOrDownloadBlob } from './nativeBridge.js';
 import { isQuotaExceededError } from './persistence.js';
-import { escapeCssAttrValue, extractSafeUrls, sanitizeFileName } from './security.js';
+import { escapeCssAttrValue, extractSafeUrls, sanitizeCodeLang } from './security.js';
 import { uid } from './store.js';
+import { copyTextToClipboard } from './nativeBridge.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const CODE_FENCE_RE = /^```([A-Za-z0-9+#._-]{0,20})$/;
+const FORMAT_SHORTCUTS = { KeyB: '**', KeyI: '*', KeyE: '`' };
 
 function createCheckmarkSvg() {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -43,6 +50,7 @@ const SLASH_ITEMS = [
   { type: 'toggle', icon: '▸', label: '토글 목록', desc: '내용을 접고 펼치는 노션 토글', keywords: '토글 접기 펼치기 toggle collapse' },
   { type: 'quote', icon: '❝', label: '인용문', desc: '핵심 문장 강조', keywords: '인용 quote' },
   { type: 'callout', icon: '💡', label: '콜아웃', desc: '눈에 띄는 메모 박스', keywords: '콜아웃 알림 callout tip' },
+  { type: 'code', icon: '</>', label: '코드 블록', desc: '고정폭 글꼴과 복사 버튼', keywords: '코드 code snippet' },
   { type: 'divider', icon: '―', label: '구분선', desc: '문단을 깔끔하게 분리', keywords: '구분선 선 divider hr' },
   { type: 'paragraph', icon: '¶', label: '본문 텍스트', desc: '일반 문단으로 전환', keywords: '본문 텍스트 paragraph text' },
 ];
@@ -68,6 +76,7 @@ const PLACEHOLDERS = {
   toggle: '토글 제목을 입력하세요',
   quote: '인용할 문장을 입력하세요',
   callout: '핵심 포인트나 팁을 적어 보세요',
+  code: '코드를 입력하세요',
 };
 
 export class BlockEditor {
@@ -75,7 +84,7 @@ export class BlockEditor {
     this.el = elements;
     this.callbacks = callbacks;
     this.focusedBlockId = null;
-    this.lightboxBlock = null;
+    this.gallery = new LightboxGallery(elements, { onToast: callbacks.onToast });
     this.slashState = {
       open: false,
       blockId: null,
@@ -91,12 +100,13 @@ export class BlockEditor {
     // Title input
     this.el.titleInput.addEventListener('input', () => {
       const note = store.getActiveNote();
-      if (!note || note.trashed) return;
+      if (!canEditNote(note)) return;
       store.pushHistory();
       note.title = this.el.titleInput.value;
       this.autoResizeTextarea(this.el.titleInput);
       store.scheduleAutoSave('제목 수정');
       this.renderFooterStats();
+      this.renderBacklinks();
     });
 
     this.el.titleInput.addEventListener('keydown', (e) => {
@@ -104,7 +114,7 @@ export class BlockEditor {
       if (e.key === 'Enter') {
         e.preventDefault();
         const note = store.getActiveNote();
-        if (!note) return;
+        if (!note || isNoteHidden(note)) return;
         if (!note.blocks.length) {
           note.blocks.push(createBlock('paragraph'));
           this.renderBlocks();
@@ -159,9 +169,9 @@ export class BlockEditor {
     // Click empty area below blocks to focus last paragraph or append new one
     this.el.editorTail.addEventListener('click', () => {
       const note = store.getActiveNote();
-      if (!note || note.trashed) return;
+      if (!canEditNote(note)) return;
       const last = note.blocks[note.blocks.length - 1];
-      if (!last || last.type === 'image' || last.type === 'divider') {
+      if (!last || last.type === 'image' || last.type === 'divider' || last.type === 'code') {
         store.pushHistory(true);
         const blk = createBlock('paragraph');
         note.blocks.push(blk);
@@ -235,18 +245,12 @@ export class BlockEditor {
 
     this.el.trashDeleteBtn.addEventListener('click', async () => {
       const note = store.getActiveNote();
-      if (!note) return;
+      if (!note || !(await ensureUnlocked([note]))) return;
       if (!confirm('이 메모와 첨부 이미지를 영구 삭제할까요?')) return;
       await store.deletePermanently(note.id);
       this.callbacks.onToast?.('메모를 영구 삭제했습니다.');
     });
 
-    // Lightbox close & save/share
-    this.el.lightboxClose.addEventListener('click', () => this.closeLightbox());
-    this.el.lightboxSaveBtn?.addEventListener('click', () => this.saveLightboxImage());
-    this.el.lightbox.addEventListener('click', (e) => {
-      if (e.target === this.el.lightbox) this.closeLightbox();
-    });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         this.closeLightbox();
@@ -283,19 +287,24 @@ export class BlockEditor {
     // Trash banner
     this.el.trashBanner.hidden = !note.trashed;
     this.el.editorBody.classList.toggle('is-readonly', Boolean(note.trashed));
+    if (isNoteHidden(note)) {
+      this.closeLightbox();
+      this.closePopovers();
+    }
 
     // Icon & Title
     this.el.iconBtn.textContent = note.icon || '📝';
     if (this.el.titleInput.value !== (note.title || '')) {
       this.el.titleInput.value = note.title || '';
     }
-    this.el.titleInput.readOnly = Boolean(note.trashed);
+    this.el.titleInput.readOnly = !canEditNote(note);
     this.autoResizeTextarea(this.el.titleInput);
 
     this.renderFolderBadge();
     this.renderTags();
     this.renderBlocks();
     this.renderFooterStats();
+    this.renderBacklinks();
   }
 
   renderMetaOnly() {
@@ -309,6 +318,7 @@ export class BlockEditor {
     this.renderFolderBadge();
     this.renderTags();
     this.renderFooterStats();
+    this.renderBacklinks();
   }
 
   renderFolderBadge() {
@@ -370,6 +380,11 @@ export class BlockEditor {
   renderFooterStats() {
     const note = store.getActiveNote();
     if (!note) return;
+    if (isNoteHidden(note)) {
+      this.el.footerMeta.textContent = LOCKED_LABEL;
+      if (this.el.checklistToolsBar) this.el.checklistToolsBar.hidden = true;
+      return;
+    }
     const { total, done, chars, images } = countChecklistStats(note);
 
     const parts = [];
@@ -419,7 +434,7 @@ export class BlockEditor {
    */
   sortCompletedTodosDown() {
     const note = store.getActiveNote();
-    if (!note || note.trashed) return;
+    if (!canEditNote(note)) return;
 
     const blocks = note.blocks;
     let changed = false;
@@ -480,7 +495,7 @@ export class BlockEditor {
 
   uncheckAllTodos() {
     const note = store.getActiveNote();
-    if (!note || note.trashed) return;
+    if (!canEditNote(note)) return;
     const checkedBlocks = note.blocks.filter((b) => b.type === 'todo' && b.checked);
     if (checkedBlocks.length === 0) return;
 
@@ -503,6 +518,16 @@ export class BlockEditor {
 
     const listEl = this.el.blocksList;
     listEl.replaceChildren();
+
+    const hidden = isNoteHidden(note);
+    this.el.lockScreen.hidden = !hidden;
+    this.el.editorTail.hidden = hidden;
+    this.el.lockError.hidden = true;
+    this.el.lockPinInput.value = '';
+    if (hidden) {
+      this.callbacks.onFocusChange?.(null);
+      return;
+    }
 
     let numberedIndex = 0;
     note.blocks.forEach((block, index) => {
@@ -555,6 +580,11 @@ export class BlockEditor {
 
     if (block.type === 'image') {
       row.appendChild(this.createImageBlockElement(block, note));
+      return row;
+    }
+
+    if (block.type === 'code') {
+      row.appendChild(this.createCodeBlock(block, note, index));
       return row;
     }
 
@@ -704,6 +734,14 @@ export class BlockEditor {
     textarea.addEventListener('keydown', (e) => {
       if (note.trashed) return;
       if (e.isComposing || e.keyCode === 229) return;
+      if (this.handleFormatShortcut(e)) return;
+
+      const fence = block.type === 'paragraph' && CODE_FENCE_RE.exec(textarea.value);
+      if (e.key === 'Enter' && fence) {
+        e.preventDefault();
+        this.convertToCode(block, fence[1]);
+        return;
+      }
 
       // Slash menu keyboard navigation
       if (this.slashState.open && this.slashState.blockId === block.id) {
@@ -792,9 +830,15 @@ export class BlockEditor {
         store.scheduleAutoSave('토글 내용 수정');
         this.renderFooterStats();
       });
+      detailTa.addEventListener('keydown', (e) => {
+        if (note.trashed || e.isComposing || e.keyCode === 229) return;
+        this.handleFormatShortcut(e);
+      });
       detailWrap.appendChild(detailTa);
       contentCol.appendChild(detailWrap);
+      this.attachRendered(detailTa);
     }
+    this.attachRendered(textarea);
 
     renderLinkChips();
     contentCol.appendChild(linkChipsEl);
@@ -897,7 +941,7 @@ export class BlockEditor {
           markLoaded();
         }
         imgEl.addEventListener('click', () => {
-          this.openLightbox(url, block);
+          this.gallery.open(note, block);
         });
       })
       .catch(() => {
@@ -934,9 +978,218 @@ export class BlockEditor {
     return getImageUrl(imageId);
   }
 
+  /* ==================== RENDERED INLINE FORMATTING ==================== */
+
+  /**
+   * While `textarea` is unfocused and holds formatting, shows a DOM-built preview instead.
+   * A click (or keyboard focus) on the preview swaps straight back to the textarea.
+   */
+  attachRendered(textarea) {
+    const view = document.createElement('div');
+    view.className = `${textarea.className} block-rendered`;
+    view.tabIndex = 0;
+    textarea.after(view);
+    const host = textarea.parentElement;
+
+    const update = () => {
+      const show = hasInlineFormat(textarea.value);
+      if (show) renderInline(view, textarea.value, { onLink: (title) => this.openWikiLink(title) });
+      else view.replaceChildren();
+      host.classList.toggle('is-rendered', show);
+    };
+    const edit = (caret) => {
+      host.classList.remove('is-rendered');
+      this.autoResizeTextarea(textarea);
+      textarea.focus({ preventScroll: true });
+      if (typeof caret === 'number') textarea.setSelectionRange(caret, caret);
+    };
+
+    view.addEventListener('click', (e) => {
+      if (e.target.closest('.wiki-link') || !window.getSelection().isCollapsed) return;
+      edit(sourceOffsetAtPoint(e.clientX, e.clientY) ?? textarea.value.length);
+    });
+    view.addEventListener('focus', (e) => {
+      // Only keyboard focus; pointer focus is handled by the click above.
+      if (e.target === view && view.matches(':focus-visible')) edit(textarea.value.length);
+    });
+    textarea.addEventListener('focus', () => host.classList.remove('is-rendered'));
+    textarea.addEventListener('blur', () => {
+      // A window switch blurs while keeping the element active; keep editing then.
+      if (document.activeElement !== textarea) update();
+    });
+    update();
+  }
+
+  async openWikiLink(title) {
+    const target = createTitleResolver(store.notes)(title);
+    if (target) {
+      await store.selectNote(target.id);
+      return;
+    }
+    if (!confirm(`'${title}' 메모가 없습니다. 새로 만들까요?`)) return;
+    await store.createNote({ title });
+  }
+
+  renderBacklinks() {
+    const panel = this.el.backlinksPanel;
+    const note = store.getActiveNote();
+    if (!note) return;
+    const links = isNoteHidden(note) ? [] : findBacklinks(store.notes, note, isNoteHidden);
+    panel.hidden = links.length === 0;
+    this.el.backlinksSummary.textContent = `백링크 (${links.length})`;
+    this.el.backlinksList.replaceChildren(
+      ...links.map(({ note: source, snippet }) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'backlink-item';
+        const title = document.createElement('span');
+        title.className = 'backlink-title';
+        title.textContent = `${source.icon || '📝'} ${source.title || '제목 없음'}`;
+        const text = document.createElement('span');
+        text.className = 'backlink-snippet';
+        text.textContent = snippet ?? LOCKED_LABEL;
+        btn.append(title, text);
+        btn.addEventListener('click', () => store.selectNote(source.id));
+        return btn;
+      })
+    );
+  }
+
+  /** Wraps / unwraps the selection of the focused text block in a markdown marker. */
+  applyInlineFormat(marker) {
+    const ta = document.activeElement;
+    const note = store.getActiveNote();
+    if (
+      !canEditNote(note) ||
+      !ta?.matches?.('textarea.block-input:not(.code-input), textarea.toggle-detail-input') ||
+      !this.el.blocksList.contains(ta)
+    ) {
+      return;
+    }
+    const next = toggleWrap(ta.value, ta.selectionStart, ta.selectionEnd, marker);
+    store.pushHistory(true);
+    ta.value = next.value;
+    ta.setSelectionRange(next.start, next.end);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  handleFormatShortcut(e) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return false;
+    const marker = e.shiftKey ? (e.code === 'KeyH' ? '==' : null) : FORMAT_SHORTCUTS[e.code];
+    if (!marker) return false;
+    e.preventDefault();
+    this.applyInlineFormat(marker);
+    return true;
+  }
+
+  /* ==================== CODE BLOCK ==================== */
+
+  convertToCode(block, lang = '') {
+    store.pushHistory(true);
+    block.type = 'code';
+    block.lang = sanitizeCodeLang(lang);
+    block.text = '';
+    this.closeSlashMenu();
+    store.scheduleAutoSave('코드 블록 변환');
+    this.renderBlocks();
+    this.focusBlock(block.id, 0);
+  }
+
+  createCodeBlock(block, note, index) {
+    const box = document.createElement('div');
+    box.className = 'code-block';
+    const head = document.createElement('div');
+    head.className = 'code-block-head';
+
+    const lang = document.createElement('input');
+    lang.type = 'text';
+    lang.className = 'code-lang-input';
+    lang.placeholder = '언어';
+    lang.maxLength = 20;
+    lang.value = block.lang || '';
+    lang.readOnly = Boolean(note.trashed);
+    lang.setAttribute('aria-label', '코드 언어');
+    lang.addEventListener('focus', () => this.setFocusedBlock(block.id));
+    lang.addEventListener('input', () => {
+      if (note.trashed) return;
+      store.pushHistory();
+      block.lang = sanitizeCodeLang(lang.value);
+      if (lang.value !== block.lang) lang.value = block.lang;
+      store.scheduleAutoSave('코드 언어 수정');
+    });
+
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'code-copy-btn';
+    copy.textContent = '복사';
+    copy.addEventListener('click', async () => {
+      try {
+        await copyTextToClipboard(block.text || '');
+        this.callbacks.onToast?.('코드를 복사했습니다.');
+      } catch {
+        this.callbacks.onToast?.('복사에 실패했습니다.');
+      }
+    });
+    head.append(lang, copy);
+
+    const ta = document.createElement('textarea');
+    ta.className = 'block-input code-input';
+    ta.rows = 1;
+    ta.spellcheck = false;
+    ta.setAttribute('autocapitalize', 'off');
+    ta.setAttribute('autocomplete', 'off');
+    ta.placeholder = PLACEHOLDERS.code;
+    ta.value = block.text || '';
+    ta.readOnly = Boolean(note.trashed);
+    ta.dataset.blockId = block.id;
+    const commit = () => {
+      block.text = ta.value;
+      this.autoResizeTextarea(ta);
+      store.scheduleAutoSave('코드 입력');
+      this.renderFooterStats();
+    };
+    ta.addEventListener('focus', () => this.setFocusedBlock(block.id));
+    ta.addEventListener('input', () => {
+      if (note.trashed) return;
+      store.pushHistory();
+      commit();
+    });
+    ta.addEventListener('keydown', (e) => {
+      if (note.trashed || e.isComposing || e.keyCode === 229) return;
+      const start = ta.selectionStart;
+      if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        store.pushHistory();
+        ta.setRangeText('  ', start, ta.selectionEnd, 'end');
+        commit();
+      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+        // Plain Enter is a newline inside code; a modifier leaves the block.
+        e.preventDefault();
+        store.pushHistory(true);
+        const next = createBlock('paragraph');
+        note.blocks.splice(note.blocks.indexOf(block) + 1, 0, next);
+        store.scheduleAutoSave('문단 추가');
+        this.renderBlocks();
+        this.focusBlock(next.id, 0);
+      } else if (e.key === 'Backspace' && !ta.value) {
+        e.preventDefault();
+        this.handleBlockBackspaceAtStart(block, index, e);
+      }
+    });
+
+    box.append(head, ta);
+    return box;
+  }
+
   tryMarkdownShortcut(block, textarea) {
     if (block.type !== 'paragraph') return false;
     const val = textarea.value;
+
+    const fence = /^```([A-Za-z0-9+#._-]{0,20})[ \n]$/.exec(val);
+    if (fence) {
+      this.convertToCode(block, fence[1]);
+      return true;
+    }
     const rules = [
       { prefix: '### ', type: 'h3' },
       { prefix: '## ', type: 'h2' },
@@ -1062,6 +1315,7 @@ export class BlockEditor {
       delete block.emoji;
       delete block.detail;
       delete block.open;
+      delete block.lang;
       store.scheduleAutoSave('문단 전환');
       this.renderBlocks();
       this.focusBlock(block.id, 0);
@@ -1091,8 +1345,11 @@ export class BlockEditor {
     }
 
     // Merge into previous text block
-    const caretPos = (prev.text || '').length;
-    prev.text = (prev.text || '') + (block.text || '');
+    let caretPos = (prev.text || '').length;
+    // Text merged into a code block starts on its own line.
+    const joiner = prev.type === 'code' && prev.text && block.text ? '\n' : '';
+    caretPos += joiner.length;
+    prev.text = (prev.text || '') + joiner + (block.text || '');
     note.blocks.splice(index, 1);
     store.scheduleAutoSave('블록 병합');
     this.renderBlocks();
@@ -1137,6 +1394,10 @@ export class BlockEditor {
       `textarea[data-block-id="${escapeCssAttrValue(blockId)}"]`
     );
     if (!textarea) return;
+    if (textarea.parentElement.classList.contains('is-rendered')) {
+      textarea.parentElement.classList.remove('is-rendered');
+      this.autoResizeTextarea(textarea);
+    }
     textarea.focus({ preventScroll: true });
     if (typeof caretPos === 'number') {
       const clamped = Math.max(0, Math.min(caretPos, textarea.value.length));
@@ -1161,7 +1422,7 @@ export class BlockEditor {
    */
   applyOrInsertBlock(type) {
     const note = store.getActiveNote();
-    if (!note || note.trashed) return;
+    if (!canEditNote(note)) return;
 
     store.pushHistory(true);
     const curIndex = note.blocks.findIndex((b) => b.id === this.focusedBlockId);
@@ -1180,7 +1441,7 @@ export class BlockEditor {
 
     // Heading smart toggle: paragraph -> h2 -> h3 -> paragraph
     if (type === 'heading') {
-      if (cur && cur.type !== 'image' && cur.type !== 'divider') {
+      if (cur && !['image', 'divider', 'code'].includes(cur.type)) {
         cur.type = cur.type === 'h2' ? 'h3' : cur.type === 'h3' ? 'paragraph' : 'h2';
         delete cur.checked;
         delete cur.emoji;
@@ -1200,6 +1461,7 @@ export class BlockEditor {
         delete cur.emoji;
         delete cur.detail;
         delete cur.open;
+        delete cur.lang;
         store.scheduleAutoSave('문단 전환');
         this.renderBlocks();
         this.focusBlock(cur.id, (cur.text || '').length);
@@ -1209,6 +1471,7 @@ export class BlockEditor {
         cur.type = type;
         if (type === 'todo') cur.checked = false;
         if (type === 'callout') cur.emoji = '💡';
+        if (type === 'code') cur.lang = '';
         if (type === 'toggle') {
           cur.detail = '';
           cur.open = true;
@@ -1232,7 +1495,7 @@ export class BlockEditor {
 
   moveFocusedBlock(direction) {
     const note = store.getActiveNote();
-    if (!note || note.trashed || !this.focusedBlockId) return;
+    if (!canEditNote(note) || !this.focusedBlockId) return;
     const idx = note.blocks.findIndex((b) => b.id === this.focusedBlockId);
     const targetIdx = idx + direction;
     if (idx === -1 || targetIdx < 0 || targetIdx >= note.blocks.length) return;
@@ -1247,7 +1510,7 @@ export class BlockEditor {
 
   deleteBlock(blockId) {
     const note = store.getActiveNote();
-    if (!note || note.trashed) return;
+    if (!canEditNote(note)) return;
     const idx = note.blocks.findIndex((b) => b.id === blockId);
     if (idx === -1) return;
 
@@ -1278,7 +1541,7 @@ export class BlockEditor {
 
   async insertImageFiles(fileList) {
     const note = store.getActiveNote();
-    if (!note || note.trashed) return;
+    if (!canEditNote(note)) return;
     const files = Array.from(fileList || []).filter(
       (f) => f && f.type.startsWith('image/') && f.type.toLowerCase() !== 'image/svg+xml'
     );
@@ -1525,6 +1788,7 @@ export class BlockEditor {
     block.text = '';
     if (item.type === 'todo') block.checked = false;
     if (item.type === 'callout') block.emoji = '💡';
+    if (item.type === 'code') block.lang = '';
     if (item.type === 'toggle') {
       block.detail = '';
       block.open = true;
@@ -1578,61 +1842,12 @@ export class BlockEditor {
 
   /* ==================== LIGHTBOX ==================== */
 
-  openLightbox(url, block) {
-    this.lightboxBlock = block;
-    this.el.lightboxImg.src = url;
-    const meta = block.meta || {};
-    const infoParts = [];
-    if (block.caption) infoParts.push(block.caption);
-    if (meta.width && meta.height) infoParts.push(`${meta.width}×${meta.height}`);
-    if (meta.originalSize && meta.compressedSize) {
-      infoParts.push(
-        `${meta.formatLabel || 'WebP'} ${formatBytes(meta.originalSize)} → ${formatBytes(meta.compressedSize)} (-${meta.savingsPercent || 0}%)`
-      );
-    }
-    this.el.lightboxInfo.textContent = infoParts.join(' · ') || '첨부 이미지';
-    this.el.lightbox.hidden = false;
-  }
-
-  async saveLightboxImage() {
-    const block = this.lightboxBlock;
-    if (!block?.imageId) return;
-    try {
-      const record = await getImageRecord(block.imageId);
-      if (!record?.blob) {
-        this.callbacks.onToast?.('저장할 이미지를 찾지 못했습니다.');
-        return;
-      }
-      const ext = record.mimeType === 'image/jpeg' ? 'jpg' : record.mimeType === 'image/png' ? 'png' : 'webp';
-      const safeCap = (block.caption || '').trim().slice(0, 32);
-      const fileName = sanitizeFileName(safeCap || block.imageId, {
-        fallback: 'memo-lite-image',
-        ext,
-        maxLength: 64,
-      });
-      const outcome = await shareOrDownloadBlob({
-        blob: record.blob,
-        fileName,
-        title: safeCap || '메모 라이트 이미지',
-      });
-      this.callbacks.onToast?.(
-        outcome === 'shared' ? '이미지 공유 창을 열었습니다.' : '압축 이미지를 저장했습니다.'
-      );
-    } catch (err) {
-      console.error(err);
-      this.callbacks.onToast?.('이미지 저장 중 오류가 발생했습니다.');
-    }
-  }
-
   closeLightbox() {
-    if (this.el.lightbox.hidden) return;
-    this.el.lightbox.hidden = true;
-    this.el.lightboxImg.src = '';
-    this.lightboxBlock = null;
+    this.gallery.close();
   }
 
   isLightboxOpen() {
-    return !this.el.lightbox.hidden;
+    return this.gallery.isOpen();
   }
 
   hasOpenPopover() {

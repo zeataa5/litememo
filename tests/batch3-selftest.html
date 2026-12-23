@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>RUNNING</title>
+</head>
+<body>
+  <pre id="output">Running LiteMemo batch 3 self-tests…</pre>
+  <script type="module">
+    import { parseInline, renderInline, hasInlineFormat, toggleWrap } from '../js/inlineFormat.js';
+    import { extractWikiLinks, findBacklinks, createTitleResolver } from '../js/wikiLink.js';
+    import { ensureDeletedAt, isTrashExpired, trashDaysLeft, cleanTagName } from '../js/noteOps.js';
+    import { createPinLock, verifyPin, sanitizePinLock, PinThrottle } from '../js/security.js';
+    import { validateBackupPayload, validateFolderNotesManifest, sanitizeNote } from '../js/backupValidator.js';
+    import { isNoteHidden, unlockedNoteIds } from '../js/pinLock.js';
+    import { noteToMarkdown } from '../js/store.js';
+    import { setStorageAdapter, initStorage, importBackupJSON, exportBackupJSON, exportBackupStream, getPinLock, savePinLock } from '../js/db.js';
+    import { createIndexedDbAdapter } from '../js/storage/indexedDbAdapter.js';
+    import { createCapacitorStorageAdapter } from '../js/storage/capacitorAdapter.js';
+
+    const lines = [];
+    let passed = 0;
+    let failed = 0;
+    function assert(cond, msg) {
+      if (!cond) throw new Error(msg || 'Assertion failed');
+    }
+    function same(a, b, msg) {
+      assert(JSON.stringify(a) === JSON.stringify(b), `${msg}: ${JSON.stringify(a)}`);
+    }
+    async function runTest(name, fn) {
+      try {
+        await fn();
+        passed += 1;
+        lines.push(`[PASS] ${name}`);
+      } catch (err) {
+        failed += 1;
+        lines.push(`[FAIL] ${name}: ${err?.message || err}`);
+      }
+    }
+    const note = (id, extra = {}) => ({
+      id, title: id, icon: '📝', cover: '', folderId: null, tags: [], pinned: false,
+      trashed: false, createdAt: 1, updatedAt: 2,
+      blocks: [{ id: 'b_' + id, type: 'paragraph', text: 'body ' + id }],
+      ...extra,
+    });
+    const para = (text) => [{ id: 'b', type: 'paragraph', text }];
+
+    async function main() {
+      await runTest('B3-F1. inline formatting renders DOM nodes and neutralises XSS', () => {
+        const el = document.createElement('div');
+        const hostile = '**<img src=x onerror=alert(1)>** *<script>x</' + 'script>* ==hl== `<b>` [[<svg onload=1>]]';
+        let clicked = '';
+        renderInline(el, hostile, { onLink: (t) => (clicked = t) });
+        assert(!el.querySelector('img, script, svg, b'), 'markup parsed');
+        assert(el.querySelector('strong').textContent === '<img src=x onerror=alert(1)>', 'bold');
+        assert(el.querySelector('em').textContent.startsWith('<script>'), 'italic');
+        assert(el.querySelector('mark.inline-hl').textContent === 'hl', 'highlight');
+        assert(el.querySelector('code.inline-code').textContent === '<b>', 'code');
+        el.querySelector('button.wiki-link').click();
+        assert(clicked === '<svg onload=1>', 'link click');
+        renderInline(el, '***both*** and **a *b* c**\nnext **open');
+        assert(el.querySelector('strong em').textContent === 'both', 'nested');
+        assert(el.textContent === 'both and a b c\nnext **open', `text: ${el.textContent}`);
+        for (const plain of ['2 * 3 * 4', 'a == b == c', '**', '****', 'snake`', '[[]]']) {
+          assert(!hasInlineFormat(plain), `false positive: ${plain}`);
+        }
+        const started = performance.now();
+        parseInline('**a *b ==c `d [['.repeat(6000));
+        assert(performance.now() - started < 1000, 'parser must stay fast on unclosed markers');
+      });
+
+      await runTest('B3-F1. wrap / unwrap selection', () => {
+        same(toggleWrap('ab cd', 0, 2, '**'), { value: '**ab** cd', start: 2, end: 4 }, 'wrap');
+        same(toggleWrap('**ab** cd', 2, 4, '**'), { value: 'ab cd', start: 0, end: 2 }, 'unwrap outside');
+        same(toggleWrap('**ab**', 0, 6, '**'), { value: 'ab', start: 0, end: 2 }, 'unwrap inside');
+        assert(toggleWrap('**ab**', 2, 4, '*').value === '***ab***', 'italic keeps bold');
+        assert(toggleWrap('***ab***', 3, 5, '*').value === '**ab**', 'italic off keeps bold');
+        same(toggleWrap('ab', 1, 1, '`'), { value: 'a``b', start: 2, end: 2 }, 'empty selection');
+        assert(cleanTagName('  #태그 ') === '태그', 'leading space before #');
+      });
+
+      await runTest('B3-F1. code block backup validation and markdown fences', () => {
+        const blocks = [{ id: 'c', type: 'code', text: 'a\n```\nb', lang: 'js"><x>\n```' }];
+        const clean = sanitizeNote(note('n', { blocks }));
+        same([clean.blocks[0].type, clean.blocks[0].lang], ['code', 'jsx'], 'type/lang');
+        const md = noteToMarkdown(clean);
+        assert(md.includes('````jsx\na\n```\nb\n````'), md);
+        assert(noteToMarkdown(note('n', { blocks: [{ type: 'code', text: 'x', lang: '' }] })).includes('```\nx\n```'), 'plain fence');
+      });
+
+      await runTest('B3-F3. wiki links, resolution and backlinks (locked bodies stay private)', () => {
+        same(extractWikiLinks('[[회의 노트]] x [[ b ]] `[[code]]` [[a[b]] [[]]'), ['회의 노트', 'b'], 'extract');
+        const started = performance.now();
+        extractWikiLinks('[['.repeat(20000));
+        assert(performance.now() - started < 1000, 'no ReDoS');
+        const target = note('t', { title: 'Plan' });
+        const notes = [
+          target,
+          note('lower', { title: 'plan', trashed: true }),
+          note('a', { blocks: para('see [[plan]] now') }),
+          note('secret', { locked: true, blocks: para('SECRET [[Plan]]') }),
+          note('gone', { trashed: true, blocks: para('[[Plan]]') }),
+          note('codeonly', { blocks: [{ type: 'code', text: '[[Plan]]' }] }),
+        ];
+        assert(createTitleResolver(notes)('PLAN') === target, 'case-insensitive skips trash');
+        const links = findBacklinks(notes, target, isNoteHidden);
+        same(links.map((l) => [l.note.id, l.snippet]), [['a', 'see [[plan]] now'], ['secret', null]], 'backlinks');
+      });
+
+      await runTest('B3-F4. trash retention: 29 days kept, 31 days purged, backfill and backup', () => {
+        const now = Date.now();
+        const day = 86400000;
+        assert(!isTrashExpired({ trashed: true, deletedAt: now - 29 * day }, now), '29d');
+        assert(isTrashExpired({ trashed: true, deletedAt: now - 31 * day }, now), '31d');
+        assert(isTrashExpired({ trashed: true, deletedAt: now - 30 * day }, now), '30d boundary');
+        assert(!isTrashExpired({ trashed: false, deletedAt: 1 }, now), 'not trashed');
+        assert(trashDaysLeft({ deletedAt: now - 29 * day }, now) === 1, 'days left');
+        const legacy = { trashed: true, updatedAt: 5 };
+        assert(ensureDeletedAt(legacy, now) && legacy.deletedAt === 5, 'backfill');
+        assert(sanitizeNote(note('n', { trashed: true, deletedAt: 123 })).deletedAt === 123, 'preserved');
+        assert(!('deletedAt' in sanitizeNote(note('n', { deletedAt: 123 }))), 'only when trashed');
+      });
+
+      let pinLock;
+      await runTest('B3-F5. PIN PBKDF2 hash/verify, schema and 5-failure backoff', async () => {
+        pinLock = await createPinLock('4821');
+        assert(pinLock.iterations === 210000 && !JSON.stringify(pinLock).includes('4821'), 'hash only');
+        assert((await verifyPin('4821', pinLock)) && !(await verifyPin('4822', pinLock)), 'verify');
+        for (const bad of ['123', '123456789', 'abcd']) {
+          let threw = false;
+          try { await createPinLock(bad); } catch { threw = true; }
+          assert(threw, `rejects ${bad}`);
+        }
+        same(sanitizePinLock({ ...pinLock, pin: '4821' }), pinLock, 'extra keys dropped');
+        for (const bad of [null, { ...pinLock, iterations: 1 }, { ...pinLock, iterations: 1e9 }, { ...pinLock, salt: 'x' }]) {
+          assert(sanitizePinLock(bad) === null, 'invalid schema');
+        }
+        const store = new Map();
+        const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+        let clock = 1000;
+        const throttle = new PinThrottle({ now: () => clock, storage });
+        for (let i = 0; i < 4; i++) throttle.fail();
+        assert(throttle.remainingMs() === 0, '4 failures');
+        throttle.fail();
+        assert(throttle.remainingMs() === 30000, '5th failure');
+        assert(new PinThrottle({ now: () => clock, storage }).remainingMs() === 30000, 'survives reload');
+        clock += 30000;
+        assert(throttle.remainingMs() === 0, 'expires');
+      });
+
+      await runTest('B3-F5. pinLock/locked in backups: validation, legacy, export, merge protection', async () => {
+        const base = { app: 'LiteMemo', version: 1 };
+        for (const validate of [validateBackupPayload, validateFolderNotesManifest]) {
+          const res = validate({ ...base, pinLock: { ...pinLock, pin: '4821' }, notes: [note('n', { locked: true })] });
+          same(res.pinLock, pinLock, 'pinLock');
+          assert(res.notes[0].locked === true, 'locked');
+          const legacy = validate({ ...base, notes: [note('n', { locked: 'yes' })] });
+          assert(legacy.pinLock === null && legacy.notes[0].locked === false, 'legacy');
+        }
+        const dbName = 'LiteMemoBatch3_' + Date.now();
+        const adapter = createIndexedDbAdapter({ dbName });
+        setStorageAdapter(adapter);
+        await initStorage();
+        assert(adapter.dbVersion === 4, 'IDB stays v4');
+        await adapter.saveNote(note('plain'));
+        await savePinLock(pinLock);
+        assert(!('pinLock' in (await exportBackupJSON())), 'no hash without locked notes');
+        await adapter.saveNote(note('s', { locked: true }));
+        let streamed = '';
+        await exportBackupStream((c) => (streamed += c));
+        for (const backup of [await exportBackupJSON(), JSON.parse(streamed)]) {
+          same(backup.pinLock, pinLock, 'exported');
+        }
+        const other = await createPinLock('9999');
+        await importBackupJSON({ ...base, pinLock: other, notes: [note('s')] }, 'merge');
+        same(await getPinLock(), pinLock, 'merge keeps local PIN');
+        assert((await adapter.getNote('s')).locked === true, 'merge cannot unlock');
+        await importBackupJSON({ ...base, pinLock: other, notes: [note('s')] }, 'replace');
+        same(await getPinLock(), other, 'replace adopts backup PIN');
+
+        // Purging a note keeps images that a surviving duplicate still shows.
+        await adapter.saveImage({ id: 'shared', noteId: 's', blob: new Blob(['x']) });
+        await adapter.saveImage({ id: 'own', noteId: 's', blob: new Blob(['y']) });
+        await adapter.deleteNotePermanent('s', { keepImageIds: new Set(['shared']) });
+        assert((await adapter.getImage('shared')) && !(await adapter.getImage('own')), 'keepImageIds');
+        (await adapter.openDB()).close();
+        indexedDB.deleteDatabase(dbName);
+        localStorage.removeItem(adapter._settingKey('pinLock'));
+      });
+
+      await runTest('B3. Capacitor adapter adds locked/deleted_at columns and app_meta settings', async () => {
+        const executed = [];
+        const runs = [];
+        const sqlite = {
+          createConnection: async () => {},
+          open: async () => {},
+          execute: async ({ statements }) => executed.push(statements),
+          query: async ({ statement }) =>
+            statement.startsWith('PRAGMA') ? { values: [{ name: 'folder_id' }, { name: 'archived' }] } : { values: [] },
+          run: async (args) => runs.push(args),
+        };
+        const adapter = createCapacitorStorageAdapter({ capacitor: {}, sqlite, filesystem: { mkdir: async () => {} } });
+        await adapter.init();
+        for (const col of ['locked', 'deleted_at']) {
+          assert(executed.some((s) => s.includes(`ADD COLUMN ${col} `)), col);
+        }
+        await adapter.saveNote(note('n', { locked: true, trashed: true, deletedAt: 77 }));
+        await adapter.setSetting('pinLock', pinLock);
+        same(runs[0].values.slice(12), [1, 77], 'bound');
+        for (const { statement, values } of runs) {
+          assert((statement.match(/\?/g) || []).length === values.length, 'param count');
+        }
+      });
+
+      await runTest('B3. UI smoke (index.html): format, code, links, gallery, lock, auto-purge', uiSmoke);
+
+      lines.push('', `Passed: ${passed}, Failed: ${failed}`);
+      document.getElementById('output').textContent = lines.join('\n');
+      document.title = failed === 0 ? 'PASS' : 'FAIL';
+      await sendReport();
+    }
+
+    async function until(fn, msg) {
+      for (let i = 0; i < 300; i++) {
+        const value = await fn();
+        if (value) return value;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out: ${msg}`);
+    }
+
+    async function openApp(errors) {
+      const frame = document.createElement('iframe');
+      frame.style.cssText = 'width:1200px;height:800px';
+      frame.src = '../index.html';
+      await new Promise((ok) => {
+        frame.onload = ok;
+        document.body.appendChild(frame);
+      });
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      win.addEventListener('error', (e) => errors.push(e.message));
+      win.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason)));
+      const consoleError = win.console.error.bind(win.console);
+      win.console.error = (...args) => {
+        errors.push(args.join(' '));
+        consoleError(...args);
+      };
+      win.confirm = () => true;
+      const probe = doc.createElement('script');
+      probe.type = 'module';
+      probe.src = './tests/expose-store.js';
+      doc.body.appendChild(probe);
+      const store = await until(() => win.__testStore, 'store probe');
+      await until(() => store.getActiveNote(), 'init');
+      return { frame, win, doc, store };
+    }
+
+    async function uiSmoke() {
+      // The features page runs first in its own browser profile; start clean anyway.
+      localStorage.removeItem('litememo_setting_LiteMemoDB_pinLock');
+      localStorage.removeItem('litememo_pin_throttle');
+      const errors = [];
+      let app = await openApp(errors);
+      const { win, doc, store } = app;
+      const $ = (id) => doc.getElementById(id);
+      const q = (sel) => doc.querySelector(sel);
+      const type = (el, value) => {
+        el.value = value;
+        el.dispatchEvent(new win.Event('input', { bubbles: true }));
+      };
+      const key = (el, k, extra = {}) =>
+        el.dispatchEvent(new win.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...extra }));
+      const submit = (id) => $(id).requestSubmit();
+
+      await store.createNote({ title: '대상' });
+      const targetId = store.activeNoteId;
+      let ta = q('#blocksList textarea.block-input');
+      ta.focus();
+      type(ta, 'hello');
+      ta.setSelectionRange(0, 5);
+      key(ta, 'b', { ctrlKey: true, code: 'KeyB' });
+      assert(store.getActiveNote().blocks[0].text === '**hello**', 'Ctrl+B');
+      q('[data-action="fmt-highlight"]').click();
+      assert(store.getActiveNote().blocks[0].text === '**==hello==**', 'toolbar highlight');
+      ta.blur();
+      const view = await until(() => q('.is-rendered > .block-rendered'), 'rendered view');
+      assert(view.querySelector('strong mark.inline-hl').textContent === 'hello', 'rendered');
+      assert(win.getComputedStyle(ta).display === 'none', 'textarea hidden');
+      key(doc.body, 'f', { ctrlKey: true });
+      type($('findInput'), 'hello');
+      assert($('findCount').textContent === '1 / 1', 'find in formatted block');
+      assert(win.getComputedStyle(ta).display !== 'none', 'raw text shown while finding');
+      key($('findInput'), 'Escape');
+      view.click();
+      assert(doc.activeElement === ta, 'click returns to editing');
+
+      // Code block via markdown shortcut, Tab indent, search-safe data.
+      const tail = () => $('editorTail').click();
+      type(ta, 'text');
+      ta.blur();
+      store.getActiveNote().blocks.push({ id: 'blk_code', type: 'paragraph', text: '' });
+      store.emit('active-note-changed');
+      let p = q('textarea[data-block-id="blk_code"]');
+      p.focus();
+      type(p, '```js ');
+      const code = q('textarea.code-input');
+      assert(code && q('.code-lang-input').value === 'js', 'code block created');
+      type(code, 'x');
+      code.setSelectionRange(0, 0);
+      key(code, 'Tab');
+      assert(store.getActiveNote().blocks[1].text === '  x', 'tab indents');
+      tail();
+      assert(store.getActiveNote().blocks.length === 3, 'paragraph after code');
+      type(q(`textarea[data-block-id="${store.getActiveNote().blocks[2].id}"]`), '/코드');
+      assert(!$('slashMenu').hidden && $('slashMenu').textContent.includes('코드 블록'), 'slash menu');
+      key(doc.body, 'Escape');
+
+      // Gallery over two images.
+      const png = await new Promise((ok) => {
+        const c = document.createElement('canvas');
+        c.width = c.height = 4;
+        c.toBlob(ok, 'image/png');
+      });
+      await store.createNote({ title: '사진' });
+      const files = [new win.File([png], 'a.png', { type: 'image/png' }), new win.File([png], 'b.png', { type: 'image/png' })];
+      const transfer = new win.DataTransfer();
+      files.forEach((f) => transfer.items.add(f));
+      $('albumFileInput').files = transfer.files;
+      $('albumFileInput').dispatchEvent(new win.Event('change'));
+      await until(() => doc.querySelectorAll('.image-block-img.is-loaded').length === 2, 'images');
+      store.getActiveNote().blocks.filter((b) => b.type === 'image')[1].caption = '둘째';
+      doc.querySelector('.image-block-img').click();
+      assert($('lightboxCounter').textContent === '1 / 2' && !$('lightboxNextBtn').hidden, 'counter');
+      key(doc.body, 'ArrowRight');
+      assert($('lightboxCounter').textContent === '2 / 2' && $('lightboxInfo').textContent.includes('둘째'), 'arrow');
+      $('lightboxNextBtn').click();
+      assert($('lightboxCounter').textContent === '1 / 2', 'wraps');
+      $('lightboxCloseBtn').click();
+
+      // Links and backlinks.
+      await store.createNote({ title: '출처', blocks: para('비밀 본문 [[대상]] 끝') });
+      const sourceId = store.activeNoteId;
+      q('.wiki-link').click();
+      await until(() => store.activeNoteId === targetId, 'link navigates');
+      assert(!$('backlinksPanel').hidden && $('backlinksSummary').textContent === '백링크 (1)', 'backlinks');
+      await store.selectNote(sourceId);
+
+      // Lock: PIN setup, hidden DOM/snippet/search, gate, unlock, relock.
+      $('moreMenuBtn').click();
+      $('lockNoteBtn').click();
+      await until(() => !$('pinModal').hidden, 'pin setup');
+      type($('pinNewInput'), '2580');
+      type($('pinConfirmInput'), '2580');
+      submit('pinModalForm');
+      await until(() => !$('lockScreen').hidden, 'locked');
+      assert(!$('blocksList').children.length && $('pinNewInput').value === '', 'no body DOM, inputs cleared');
+      assert(!doc.body.textContent.includes('비밀 본문'), 'body text nowhere in DOM');
+      assert(doc.body.textContent.includes('🔒 잠긴 메모'), 'card snippet');
+      for (let i = 0; i < localStorage.length; i++) {
+        assert(!localStorage.getItem(localStorage.key(i)).includes('2580'), 'plain PIN stored');
+      }
+      store.setSearchQuery('비밀');
+      assert(store.getFilteredNotes().length === 0, 'body not searchable');
+      store.setSearchQuery('');
+      await store.selectNote(targetId);
+      assert($('backlinksList').textContent.includes('🔒 잠긴 메모') && !$('backlinksList').textContent.includes('비밀'), 'backlink private');
+      await store.selectNote(sourceId);
+      $('moreMenuBtn').click();
+      $('trashNoteBtn').click();
+      await until(() => !$('pinModal').hidden, 'delete needs PIN');
+      $('pinModalCancelBtn').click();
+      await new Promise((r) => setTimeout(r, 50));
+      assert(!store.getActiveNote().trashed, 'cancel keeps note');
+      type($('lockPinInput'), '1111');
+      submit('lockForm');
+      await until(() => !$('lockError').hidden, 'wrong PIN');
+      type($('lockPinInput'), '2580');
+      submit('lockForm');
+      await until(() => $('lockScreen').hidden && $('blocksList').children.length, 'unlocked');
+      assert(!$('relockBtn').hidden, 'relock button');
+      $('relockBtn').click();
+      await until(() => !$('lockScreen').hidden, 'relocked');
+      assert(!store.canUndo(), 'history dropped');
+
+      // Reload: still locked; expired trash is purged at startup.
+      await store.createNote({ title: '29일' });
+      const keepId = store.activeNoteId;
+      await store.moveToTrash(keepId);
+      await store.createNote({ title: '31일' });
+      const purgeId = store.activeNoteId;
+      await store.moveToTrash(purgeId);
+      store.notes.find((n) => n.id === keepId).deletedAt = Date.now() - 29 * 86400000;
+      store.notes.find((n) => n.id === purgeId).deletedAt = Date.now() - 31 * 86400000;
+      const { saveNote } = await import('../js/db.js');
+      setStorageAdapter(createIndexedDbAdapter());
+      await initStorage();
+      for (const n of store.notes.filter((x) => x.trashed)) await saveNote(JSON.parse(JSON.stringify(n)));
+      app.frame.remove();
+      app = await openApp(errors);
+      const reloaded = app.store;
+      assert(reloaded.notes.some((n) => n.id === keepId), '29d kept');
+      assert(!reloaded.notes.some((n) => n.id === purgeId), '31d purged');
+      assert(reloaded.notes.find((n) => n.id === sourceId).locked, 'lock persisted');
+      await reloaded.selectNote(sourceId);
+      assert(!app.doc.getElementById('lockScreen').hidden, 'locked again after restart');
+      reloaded.setFilterTag('__trash__');
+      assert(app.doc.querySelector('.is-expiry').textContent === '1일 후 자동 삭제', 'days left badge');
+
+      same(errors, [], 'runtime errors');
+      app.frame.remove();
+      localStorage.removeItem('litememo_setting_LiteMemoDB_pinLock');
+    }
+
+    async function sendReport() {
+      const token = new URLSearchParams(location.search).get('reportToken');
+      if (!token) return;
+      const results = lines.filter((l) => l.startsWith('['));
+      await fetch(`/__test_report?reportToken=${encodeURIComponent(token)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passed, failed, total: passed + failed, results }),
+      });
+    }
+
+    main().catch((err) => {
+      lines.push(`[FAIL] Fatal error: ${err?.message || err}`);
+      failed += 1;
+      sendReport();
+    });
+  </script>
+</body>
+</html>

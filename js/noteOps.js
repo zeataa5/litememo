@@ -4,6 +4,7 @@
 
 export function cleanTagName(raw) {
   return String(raw ?? '')
+    .trim()
     .replace(/^#+/, '')
     .trim()
     .slice(0, 24);
@@ -62,4 +63,27 @@ export function isVisibleInView(note, filterTag) {
   if (note.trashed) return false;
   if (filterTag === '__archive__') return Boolean(note.archived);
   return !note.archived;
+}
+
+export const TRASH_RETENTION_DAYS = 30;
+const DAY_MS = 86400000;
+
+/** Gives a trashed note a `deletedAt` when it lacks one; true when the note changed. */
+export function ensureDeletedAt(note, now = Date.now()) {
+  if (!note?.trashed || Number(note.deletedAt) > 0) return false;
+  note.deletedAt = Number(note.updatedAt) || now;
+  return true;
+}
+
+export function isTrashExpired(note, now = Date.now()) {
+  return (
+    Boolean(note?.trashed) &&
+    Number(note.deletedAt) > 0 &&
+    now - note.deletedAt >= TRASH_RETENTION_DAYS * DAY_MS
+  );
+}
+
+export function trashDaysLeft(note, now = Date.now()) {
+  const deletedAt = Number(note?.deletedAt) || now;
+  return Math.max(0, Math.ceil((deletedAt + TRASH_RETENTION_DAYS * DAY_MS - now) / DAY_MS));
 }

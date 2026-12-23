@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS notes (
   trashed INTEGER NOT NULL DEFAULT 0,
   blocks_json TEXT NOT NULL DEFAULT '[]',
   archived INTEGER NOT NULL DEFAULT 0,
+  locked INTEGER NOT NULL DEFAULT 0,
+  deleted_at INTEGER DEFAULT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -53,6 +55,11 @@ CREATE TABLE IF NOT EXISTS folders (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_folders_order ON folders(sort_order ASC, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+  key TEXT PRIMARY KEY NOT NULL,
+  value_json TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS templates (
   id TEXT PRIMARY KEY NOT NULL,
@@ -142,6 +149,8 @@ function rowToNote(row) {
     pinned: Boolean(row.pinned),
     trashed: Boolean(row.trashed),
     archived: Boolean(row.archived),
+    locked: Boolean(row.locked),
+    ...(Number(row.deleted_at) > 0 ? { deletedAt: Number(row.deleted_at) } : {}),
     blocks: safeParseJsonArray(row.blocks_json),
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
@@ -164,6 +173,8 @@ function noteToParams(note) {
     Number(note.createdAt) || Date.now(),
     Number(note.updatedAt) || Date.now(),
     note.archived ? 1 : 0,
+    note.locked ? 1 : 0,
+    Number(note.deletedAt) || null,
   ];
 }
 
@@ -213,8 +224,8 @@ function rowToImageEntry(row) {
 
 const UPSERT_NOTE_SQL = `
 INSERT OR REPLACE INTO notes
-  (id, title, icon, cover, folder_id, tags_json, pinned, trashed, blocks_json, created_at, updated_at, archived)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  (id, title, icon, cover, folder_id, tags_json, pinned, trashed, blocks_json, created_at, updated_at, archived, locked, deleted_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `;
 
 const UPSERT_TEMPLATE_SQL = `
@@ -340,6 +351,16 @@ export class CapacitorStorageAdapter {
         statements: 'ALTER TABLE notes ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;',
       });
     }
+    for (const [name, definition] of [
+      ['locked', 'INTEGER NOT NULL DEFAULT 0'],
+      ['deleted_at', 'INTEGER DEFAULT NULL'],
+    ]) {
+      if ((tableInfo?.values || []).some((col) => col?.name === name)) continue;
+      await this._sqlite.execute({
+        database: this.dbName,
+        statements: `ALTER TABLE notes ADD COLUMN ${name} ${definition};`,
+      });
+    }
     await this._sqlite.execute({
       database: this.dbName,
       statements: 'CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(folder_id);',
@@ -417,7 +438,33 @@ export class CapacitorStorageAdapter {
     return note;
   }
 
-  async deleteNotePermanent(noteId) {
+  /* ==================== SETTINGS ==================== */
+
+  async getSetting(key) {
+    await this.init();
+    const res = await this._sqlite.query({
+      database: this.dbName,
+      statement: 'SELECT value_json FROM app_meta WHERE key = ? LIMIT 1',
+      values: [String(key)],
+    });
+    try {
+      return JSON.parse(res?.values?.[0]?.value_json ?? 'null');
+    } catch {
+      return null;
+    }
+  }
+
+  async setSetting(key, value) {
+    await this.init();
+    await this._sqlite.run({
+      database: this.dbName,
+      statement: 'INSERT OR REPLACE INTO app_meta (key, value_json) VALUES (?, ?)',
+      values: [String(key), JSON.stringify(value)],
+      transaction: true,
+    });
+  }
+
+  async deleteNotePermanent(noteId, { keepImageIds = null } = {}) {
     await this.init();
     const id = String(noteId);
 
@@ -426,13 +473,16 @@ export class CapacitorStorageAdapter {
       statement: 'SELECT id, file_path FROM image_meta WHERE note_id = ?',
       values: [id],
     });
-    const rows = imgRes?.values || [];
+    const rows = (imgRes?.values || []).filter((row) => !keepImageIds?.has(row.id));
 
     await this._sqlite.executeSet({
       database: this.dbName,
       set: [
         { statement: 'DELETE FROM notes WHERE id = ?', values: [id] },
-        { statement: 'DELETE FROM image_meta WHERE note_id = ?', values: [id] },
+        ...rows.map((row) => ({
+          statement: 'DELETE FROM image_meta WHERE id = ?',
+          values: [row.id],
+        })),
       ],
       transaction: true,
     });

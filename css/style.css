@@ -2642,3 +2642,248 @@ body.keyboard-open .toast {
   background: var(--danger-soft);
   color: var(--danger);
 }
+
+/* ==================== INLINE FORMATTING ==================== */
+
+.block-rendered {
+  display: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: text;
+}
+
+.is-rendered > .block-rendered {
+  display: block;
+}
+
+.is-rendered > textarea.block-input,
+.is-rendered > textarea.toggle-detail-input {
+  display: none;
+}
+
+.is-finding .is-rendered > .block-rendered {
+  display: none;
+}
+
+.is-finding .is-rendered > textarea.block-input,
+.is-finding .is-rendered > textarea.toggle-detail-input {
+  display: block;
+}
+
+.block-type-todo.is-checked .block-rendered {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+mark.inline-hl {
+  background: rgba(255, 212, 0, 0.38);
+  color: inherit;
+  border-radius: 2px;
+}
+
+code.inline-code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.9em;
+  background: var(--bg-active);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.wiki-link {
+  display: inline;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.tb-italic {
+  font-style: italic;
+}
+
+.tb-hl {
+  background: rgba(255, 212, 0, 0.38);
+  border-radius: 3px;
+  padding: 2px 3px;
+}
+
+/* ==================== CODE BLOCK ==================== */
+
+.code-block {
+  flex: 1;
+  min-width: 0;
+  margin: 6px 0;
+  background: var(--bg-callout);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.code-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 0;
+}
+
+.code-lang-input {
+  width: 110px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.6px;
+}
+
+.code-copy-btn {
+  font-size: 11.6px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 2px 8px;
+  border-radius: 5px;
+}
+
+.code-copy-btn:hover {
+  background: var(--bg-hover);
+}
+
+.block-input.code-input {
+  display: block;
+  padding: 4px 10px 8px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: calc(var(--editor-font-size) - 1.5px);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  tab-size: 2;
+}
+
+/* ==================== LOCK, BACKLINKS, TRASH, GALLERY ==================== */
+
+.lock-screen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 40px 0;
+}
+
+.lock-screen[hidden] {
+  display: none;
+}
+
+.lock-screen-title {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.lock-form {
+  display: flex;
+  gap: 8px;
+  width: min(280px, 100%);
+}
+
+.lock-form .modal-input {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.lock-form .modal-btn {
+  width: auto;
+}
+
+#pinModal .modal-input {
+  margin-bottom: 8px;
+}
+
+#pinModal .modal-input[hidden] {
+  display: none;
+}
+
+.backlinks-panel {
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.backlinks-panel summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 4px 0;
+}
+
+.backlink-item {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+}
+
+.backlink-item:hover {
+  background: var(--bg-hover);
+}
+
+.backlink-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.backlink-snippet {
+  font-size: 11.8px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-trash-bar {
+  flex-wrap: wrap;
+}
+
+.sidebar-trash-bar[hidden] {
+  display: none;
+}
+
+.sidebar-trash-hint {
+  width: 100%;
+  margin: 0;
+  font-size: 11.2px;
+  opacity: 0.85;
+}
+
+.note-item-badge.is-expiry {
+  color: var(--danger);
+}
+
+.lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  font-size: 26px;
+  line-height: 1;
+  z-index: 1;
+}
+
+.lightbox-nav[hidden] {
+  display: none;
+}
+
+.lightbox-nav.is-prev {
+  left: 10px;
+}
+
+.lightbox-nav.is-next {
+  right: 10px;
+}
+
+.lightbox-img {
+  touch-action: pan-y pinch-zoom;
+}

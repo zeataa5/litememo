@@ -5,6 +5,7 @@
 import { store } from './store.js';
 import { countTags } from './noteOps.js';
 import { promptText } from './dialogs.js';
+import { ensureUnlocked } from './pinUi.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -70,20 +71,24 @@ export class BulkSelection {
         (n) => `메모 ${n}개를 ${archive ? '보관했습니다' : '보관 해제했습니다'}.`
       );
     });
-    this.el.trash.addEventListener('click', () =>
-      this.run(
-        () => store.bulkMoveToTrash([...this.selected]),
+    const unlockSelected = (ids) => ensureUnlocked(store.notes.filter((n) => ids.includes(n.id)));
+    this.el.trash.addEventListener('click', async () => {
+      const ids = [...this.selected];
+      if (!(await unlockSelected(ids))) return;
+      await this.run(
+        () => store.bulkMoveToTrash(ids),
         (n) => `메모 ${n}개를 휴지통으로 옮겼습니다.`
-      )
-    );
+      );
+    });
     this.el.restore.addEventListener('click', () =>
       this.run(
         () => store.bulkRestore([...this.selected]),
         (n) => `메모 ${n}개를 복원했습니다.`
       )
     );
-    this.el.remove.addEventListener('click', () => {
+    this.el.remove.addEventListener('click', async () => {
       const ids = [...this.selected];
+      if (!(await unlockSelected(ids))) return;
       if (!confirm(`메모 ${ids.length}개와 첨부 이미지를 영구 삭제할까요?`)) return;
       return this.run(
         () => store.deleteManyPermanently(ids),

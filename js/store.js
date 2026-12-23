@@ -26,12 +26,16 @@ import { MAX_TEMPLATES, sanitizeTemplate } from './backupValidator.js';
 import {
   cleanTagName,
   countTags,
+  ensureDeletedAt,
+  isTrashExpired,
   isVisibleInView,
   removeTagsFromList,
   renameTagInList,
   reorderFolders,
 } from './noteOps.js';
 import { findMatchRanges, tagQueryOf } from './textHighlight.js';
+import { isNoteHidden, unlockedNoteIds } from './pinLock.js';
+import { sanitizeCodeLang } from './security.js';
 
 export const AUTOSAVE_DEBOUNCE_MS = 700;
 export const SAFETY_INTERVAL_MS = 30000;
@@ -78,6 +82,7 @@ export function createEmptyNote(overrides = {}) {
     pinned: false,
     trashed: false,
     archived: false,
+    locked: false,
     blocks: [createBlock('paragraph')],
     createdAt: now,
     updatedAt: now,
@@ -278,6 +283,13 @@ export function noteToMarkdown(note) {
       case 'callout':
         lines.push(`> ${block.emoji || '💡'} ${block.text}`);
         break;
+      case 'code': {
+        // The fence must be longer than any backtick run inside the block.
+        const runs = String(block.text || '').match(/`{3,}/g) || [];
+        const fence = '`'.repeat(Math.max(3, ...runs.map((r) => r.length + 1)));
+        lines.push(`${fence}${sanitizeCodeLang(block.lang)}\n${block.text || ''}\n${fence}`);
+        break;
+      }
       case 'divider':
         lines.push('---');
         break;
@@ -444,6 +456,8 @@ class LiteMemoStore {
     this.notes = notes;
     this.folders = folders || [];
     this.templates = await getAllTemplates();
+    await this._backfillDeletedAt();
+    const purged = await this.purgeExpiredTrash();
     this.sortNotes();
     this.sortFolders();
     const firstActive =
@@ -453,6 +467,57 @@ class LiteMemoStore {
     this.startSafetyTimer();
     this.bindLifecycleFlush();
     this.emit('init');
+    if (purged) this.emit('data-persisted', '휴지통 자동 비우기');
+  }
+
+  async _backfillDeletedAt() {
+    for (const note of this.notes) {
+      if (ensureDeletedAt(note)) await saveNote(note);
+    }
+  }
+
+  /** Permanently removes notes that have been in the trash for 30 days; returns the count. */
+  async purgeExpiredTrash(now = Date.now()) {
+    const expired = this.notes.filter((n) => isTrashExpired(n, now));
+    if (!expired.length) return 0;
+    try {
+      await this._destroyNotes(expired);
+    } catch (err) {
+      console.error('Trash auto-purge failed:', err);
+      return 0;
+    }
+    return expired.length;
+  }
+
+  async _destroyNotes(targets) {
+    const ids = new Set(targets.map((n) => n.id));
+    const survivors = this.notes.filter((n) => !ids.has(n.id));
+    // Duplicated notes share image ids, so images a surviving note shows are kept.
+    const keepImageIds = new Set(
+      survivors.flatMap((n) => (n.blocks || []).map((b) => b.imageId).filter(Boolean))
+    );
+    for (const note of targets) {
+      await deleteNotePermanent(note.id, { keepImageIds });
+      unlockedNoteIds.delete(note.id);
+    }
+    this.notes = survivors;
+    await cleanupOrphanImages({ extraReferencedIds: this.getAllInMemoryImageIds() });
+  }
+
+  async setLocked(noteId, locked) {
+    const note = this.notes.find((n) => n.id === noteId);
+    if (!note) return;
+    if (this.dirty) await this.flushSave('잠금 변경 전 저장');
+    note.locked = Boolean(locked);
+    note.updatedAt = Date.now();
+    unlockedNoteIds.delete(note.id);
+    // Older snapshots carry the previous lock state.
+    this.resetHistory();
+    this.sortNotes();
+    await saveNote(note);
+    this.emit('active-note-changed');
+    this.emit('list-update');
+    this.emit('data-persisted', '메모 잠금 변경');
   }
 
   startSafetyTimer() {
@@ -626,7 +691,7 @@ class LiteMemoStore {
       const inTags = (note.tags || []).some((t) => t.toLowerCase().includes(q));
       const folderName = (this.getFolderById(note.folderId)?.name || '').toLowerCase();
       const inFolder = folderName.includes(q);
-      const inBlocks = (note.blocks || []).some(
+      const inBlocks = !isNoteHidden(note) && (note.blocks || []).some(
         (b) =>
           (b.text && b.text.toLowerCase().includes(q)) ||
           (b.detail && b.detail.toLowerCase().includes(q)) ||
@@ -678,7 +743,7 @@ class LiteMemoStore {
   undo() {
     if (!this.canUndo()) return false;
     const current = this.getActiveNote();
-    if (!current) return false;
+    if (!current || isNoteHidden(current)) return false;
 
     this.redoStack.push(this.cloneNoteSnapshot(current));
     const previous = this.undoStack.pop();
@@ -687,6 +752,7 @@ class LiteMemoStore {
       this.notes[idx] = {
         ...previous,
         folderId: this.getValidFolderId(previous.folderId),
+        locked: Boolean(current.locked),
         updatedAt: Date.now(),
       };
       this.scheduleAutoSave('실행 취소');
@@ -699,7 +765,7 @@ class LiteMemoStore {
   redo() {
     if (!this.canRedo()) return false;
     const current = this.getActiveNote();
-    if (!current) return false;
+    if (!current || isNoteHidden(current)) return false;
 
     this.undoStack.push(this.cloneNoteSnapshot(current));
     const next = this.redoStack.pop();
@@ -708,6 +774,7 @@ class LiteMemoStore {
       this.notes[idx] = {
         ...next,
         folderId: this.getValidFolderId(next.folderId),
+        locked: Boolean(current.locked),
         updatedAt: Date.now(),
       };
       this.scheduleAutoSave('다시 실행');
@@ -867,6 +934,8 @@ class LiteMemoStore {
     copy.pinned = false;
     copy.trashed = false;
     copy.archived = false;
+    delete copy.deletedAt;
+    if (copy.locked) unlockedNoteIds.add(copy.id);
     copy.createdAt = now;
     copy.updatedAt = now;
     copy.blocks = copy.blocks.map((b) => ({ ...b, id: uid('blk') }));
@@ -897,6 +966,7 @@ class LiteMemoStore {
     const note = this.notes.find((n) => n.id === noteId);
     if (!note) return;
     note.trashed = true;
+    note.deletedAt = Date.now();
     note.pinned = false;
     note.updatedAt = Date.now();
     await saveNote(note);
@@ -998,6 +1068,7 @@ class LiteMemoStore {
       (note) => {
         if (note.trashed) return false;
         note.trashed = true;
+        note.deletedAt = Date.now();
         note.pinned = false;
         return true;
       },
@@ -1011,6 +1082,7 @@ class LiteMemoStore {
       (note) => {
         if (!note.trashed) return false;
         note.trashed = false;
+        delete note.deletedAt;
         return true;
       },
       '휴지통 복구'
@@ -1082,6 +1154,7 @@ class LiteMemoStore {
     const note = this.notes.find((n) => n.id === noteId);
     if (!note) return;
     note.trashed = false;
+    delete note.deletedAt;
     note.updatedAt = Date.now();
     this.sortNotes();
     await saveNote(note);
@@ -1098,11 +1171,7 @@ class LiteMemoStore {
     const ids = new Set(noteIds);
     const targets = this.notes.filter((n) => ids.has(n.id));
     if (targets.length === 0) return 0;
-    for (const note of targets) {
-      await deleteNotePermanent(note.id);
-    }
-    this.notes = this.notes.filter((n) => !ids.has(n.id));
-    await cleanupOrphanImages({ extraReferencedIds: this.getAllInMemoryImageIds() });
+    await this._destroyNotes(targets);
 
     if (!this.notes.some((n) => n.id === this.activeNoteId)) await this._openAnotherNote();
     this.emit('active-note-changed');
@@ -1123,6 +1192,8 @@ class LiteMemoStore {
     this.notes = notes;
     this.folders = folders || [];
     this.templates = await getAllTemplates();
+    unlockedNoteIds.clear();
+    await this._backfillDeletedAt();
     this.sortNotes();
     this.sortFolders();
     if (
@@ -1312,7 +1383,7 @@ class LiteMemoStore {
   addTagToActive(rawTag) {
     const note = this.getActiveNote();
     if (!note) return false;
-    const cleaned = rawTag.replace(/^#+/, '').trim().slice(0, 24);
+    const cleaned = cleanTagName(rawTag);
     if (!cleaned) return false;
     if (!Array.isArray(note.tags)) note.tags = [];
     if (note.tags.includes(cleaned)) return false;

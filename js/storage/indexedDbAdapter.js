@@ -175,14 +175,35 @@ export class IndexedDbStorageAdapter {
     return note;
   }
 
-  async deleteNotePermanent(noteId) {
+  /* ==================== SETTINGS ==================== */
+
+  // localStorage rather than a new object store, so the IndexedDB schema stays at v4.
+  _settingKey(key) {
+    return `litememo_setting_${this.dbName}_${key}`;
+  }
+
+  async getSetting(key) {
+    try {
+      return JSON.parse(localStorage.getItem(this._settingKey(key)) || 'null');
+    } catch {
+      return null;
+    }
+  }
+
+  async setSetting(key, value) {
+    localStorage.setItem(this._settingKey(key), JSON.stringify(value));
+  }
+
+  async deleteNotePermanent(noteId, { keepImageIds = null } = {}) {
     const db = await this.openDB();
     const tx = db.transaction([STORE_NOTES, STORE_IMAGES, STORE_IMAGE_META], 'readwrite');
     tx.objectStore(STORE_NOTES).delete(noteId);
 
     const imgStore = tx.objectStore(STORE_IMAGES);
     const metaStore = tx.objectStore(STORE_IMAGE_META);
-    const keys = await txRequest(imgStore.index('noteId').getAllKeys(noteId));
+    const keys = (await txRequest(imgStore.index('noteId').getAllKeys(noteId))).filter(
+      (key) => !keepImageIds?.has(key)
+    );
     for (const key of keys) {
       imgStore.delete(key);
       metaStore.delete(key);

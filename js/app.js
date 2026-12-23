@@ -23,6 +23,16 @@ import {
 import { scheduleLocalFileMirror } from './localFileBackup.js';
 import { FindInNote } from './findInNote.js';
 import { promptText } from './dialogs.js';
+import { canEditNote, isNoteHidden, unlockedNoteIds } from './pinLock.js';
+import {
+  changePin,
+  checkPin,
+  closePinModal,
+  ensurePinConfigured,
+  ensureUnlocked,
+  isPinModalOpen,
+} from './pinUi.js';
+import { getPinLock } from './db.js';
 
 const THEME_KEY = 'litememo_theme';
 const FONT_SIZE_KEY = 'litememo_font_size';
@@ -136,6 +146,23 @@ function updateHeaderPinButton() {
   pinBtn.setAttribute('aria-pressed', String(Boolean(note.pinned)));
 }
 
+const TEXT_ENTRY_IDS = new Set([
+  'searchNotesInput', 'addTagInput', 'findInput', 'inputModalField',
+  'lockPinInput', 'pinCurrentInput', 'pinNewInput', 'pinConfirmInput',
+]);
+const isTextEntry = (id) => TEXT_ENTRY_IDS.has(id);
+
+function updateRelockButton() {
+  const note = store.getActiveNote();
+  document.getElementById('relockBtn').hidden = !note?.locked || isNoteHidden(note);
+}
+
+/** Active note after the PIN gate, or null when locked and the user did not unlock it. */
+async function getReadableNote() {
+  const note = store.getActiveNote();
+  return note && (await ensureUnlocked([note])) ? note : null;
+}
+
 function downloadMarkdown(note) {
   const md = noteToMarkdown(note);
   const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
@@ -185,6 +212,15 @@ async function bootstrap() {
       lightboxInfo: document.getElementById('lightboxInfo'),
       lightboxClose: document.getElementById('lightboxCloseBtn'),
       lightboxSaveBtn: document.getElementById('lightboxSaveBtn'),
+      lightboxPrevBtn: document.getElementById('lightboxPrevBtn'),
+      lightboxNextBtn: document.getElementById('lightboxNextBtn'),
+      lightboxCounter: document.getElementById('lightboxCounter'),
+      lockScreen: document.getElementById('lockScreen'),
+      lockPinInput: document.getElementById('lockPinInput'),
+      lockError: document.getElementById('lockError'),
+      backlinksPanel: document.getElementById('backlinksPanel'),
+      backlinksSummary: document.getElementById('backlinksSummary'),
+      backlinksList: document.getElementById('backlinksList'),
     },
     {
       onToast: showToast,
@@ -205,6 +241,7 @@ async function bootstrap() {
       onInsertBlock: (type) => editor.applyOrInsertBlock(type),
       onMoveBlock: (dir) => editor.moveFocusedBlock(dir),
       onImageFiles: (files) => editor.insertImageFiles(files),
+      onFormat: (marker) => editor.applyInlineFormat(marker),
       onUndo: () => {
         if (store.undo()) showToast('실행 취소');
       },
@@ -364,6 +401,10 @@ async function bootstrap() {
 
   /** Closes the top-most batch-2 overlay; returns true when something was closed. */
   const closeExtraOverlay = () => {
+    if (isPinModalOpen()) {
+      closePinModal();
+      return true;
+    }
     const inputModal = document.getElementById('inputModal');
     if (!inputModal.hidden) {
       document.getElementById('inputModalCancelBtn').click();
@@ -432,6 +473,12 @@ async function bootstrap() {
     const archiveBtn = document.getElementById('archiveNoteBtn');
     archiveBtn.hidden = Boolean(current?.trashed);
     archiveBtn.textContent = current?.archived ? '보관 해제' : '보관';
+    const lockBtn = document.getElementById('lockNoteBtn');
+    lockBtn.hidden = Boolean(current?.trashed);
+    lockBtn.textContent = current?.locked ? '잠금 제거' : '메모 잠그기';
+    const changePinBtn = document.getElementById('changePinBtn');
+    changePinBtn.hidden = true;
+    getPinLock().then((lock) => (changePinBtn.hidden = !lock));
     moreMenu.hidden = !moreMenu.hidden;
   });
   document.addEventListener('click', (e) => {
@@ -440,9 +487,68 @@ async function bootstrap() {
     }
   });
 
-  document.getElementById('copyTextBtn').addEventListener('click', async () => {
+  document.getElementById('lockNoteBtn').addEventListener('click', async () => {
     moreMenu.hidden = true;
     const note = store.getActiveNote();
+    if (!note || note.trashed) return;
+    if (note.locked) {
+      if (!(await ensureUnlocked([note]))) return;
+      await store.setLocked(note.id, false);
+      showToast('잠금을 제거했습니다.');
+    } else {
+      if (!(await ensurePinConfigured())) return;
+      findInNote.close();
+      await store.setLocked(note.id, true);
+      showToast('메모를 잠갔습니다. 화면 잠금이며, 평문·폴더 백업에는 본문이 그대로 저장됩니다.', {
+        multiline: true,
+        duration: 5000,
+      });
+    }
+  });
+
+  document.getElementById('changePinBtn').addEventListener('click', async () => {
+    moreMenu.hidden = true;
+    if (await changePin()) showToast('PIN을 변경했습니다.');
+  });
+
+  document.getElementById('relockBtn').addEventListener('click', async () => {
+    const note = store.getActiveNote();
+    if (!note?.locked) return;
+    if (store.dirty) await store.flushSave('다시 잠그기 전 저장');
+    unlockedNoteIds.delete(note.id);
+    // Undo snapshots must not outlive the lock.
+    store.resetHistory();
+    findInNote.close();
+    store.emit('active-note-changed');
+  });
+
+  document.getElementById('lockForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const note = store.getActiveNote();
+    if (!note) return;
+    const input = document.getElementById('lockPinInput');
+    const error = document.getElementById('lockError');
+    const pinLock = await getPinLock();
+    if (!pinLock) {
+      await ensureUnlocked([note]);
+      return;
+    }
+    const message = await checkPin(input.value, pinLock);
+    input.value = '';
+    // The user may have moved to another note while the hash was computed.
+    if (store.getActiveNote()?.id !== note.id) return;
+    if (message) {
+      error.textContent = message;
+      error.hidden = false;
+      return;
+    }
+    unlockedNoteIds.add(note.id);
+    store.emit('active-note-changed');
+  });
+
+  document.getElementById('copyTextBtn').addEventListener('click', async () => {
+    moreMenu.hidden = true;
+    const note = await getReadableNote();
     if (!note) return;
     const text = noteToPlainText(note);
     if (!text) {
@@ -459,7 +565,7 @@ async function bootstrap() {
 
   document.getElementById('shareTextBtn').addEventListener('click', async () => {
     moreMenu.hidden = true;
-    const note = store.getActiveNote();
+    const note = await getReadableNote();
     if (!note) return;
     const text = noteToPlainText(note);
     if (!text) {
@@ -490,9 +596,9 @@ async function bootstrap() {
     toggleTheme();
   });
 
-  document.getElementById('exportMdBtn').addEventListener('click', () => {
+  document.getElementById('exportMdBtn').addEventListener('click', async () => {
     moreMenu.hidden = true;
-    const note = store.getActiveNote();
+    const note = await getReadableNote();
     if (note) downloadMarkdown(note);
   });
 
@@ -507,7 +613,7 @@ async function bootstrap() {
 
   document.getElementById('saveTemplateBtn').addEventListener('click', async () => {
     moreMenu.hidden = true;
-    const note = store.getActiveNote();
+    const note = await getReadableNote();
     if (!note) return;
     const hasImages = note.blocks.some((b) => b.type === 'image');
     const name = await promptText({
@@ -535,6 +641,7 @@ async function bootstrap() {
 
   document.getElementById('duplicateNoteBtn').addEventListener('click', async () => {
     moreMenu.hidden = true;
+    if (!(await getReadableNote())) return;
     await store.duplicateActiveNote();
     showToast('메모를 복제했습니다.');
   });
@@ -547,7 +654,7 @@ async function bootstrap() {
 
   document.getElementById('trashNoteBtn').addEventListener('click', async () => {
     moreMenu.hidden = true;
-    const note = store.getActiveNote();
+    const note = await getReadableNote();
     if (!note) return;
     if (note.trashed) {
       if (!confirm('이 메모를 영구 삭제할까요?')) return;
@@ -610,14 +717,14 @@ async function bootstrap() {
       // Allow native undo inside focused text inputs only if no block-level undo needed?
       // Actually intercept only when not inside search/tag input
       const tag = document.activeElement?.id;
-      if (['searchNotesInput', 'addTagInput', 'findInput', 'inputModalField'].includes(tag)) return;
-      if (store.canUndo()) {
+      if (isTextEntry(tag)) return;
+      if (store.canUndo() && canEditNote(store.getActiveNote())) {
         e.preventDefault();
         store.undo();
       }
     } else if ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y') {
       const tag = document.activeElement?.id;
-      if (['searchNotesInput', 'addTagInput', 'findInput', 'inputModalField'].includes(tag)) return;
+      if (isTextEntry(tag)) return;
       if (store.canRedo()) {
         e.preventDefault();
         store.redo();
@@ -631,6 +738,7 @@ async function bootstrap() {
       editor.render();
       sidebar.render();
       updateHeaderPinButton();
+      updateRelockButton();
       updateSaveIndicator();
       toolbar.updateActiveState(editor.getFocusedBlock());
       if (event === 'init' || event === 'active-note-changed') {
@@ -704,6 +812,10 @@ async function bootstrap() {
     () => {
       if (editor.isLightboxOpen()) {
         editor.closeLightbox();
+        return true;
+      }
+      if (isPinModalOpen()) {
+        closePinModal();
         return true;
       }
       if (closeExtraOverlay()) return true;

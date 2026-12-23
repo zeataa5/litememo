@@ -43,6 +43,9 @@ import { BulkSelection } from './bulkSelect.js';
 import { createTagManager } from './dialogs.js';
 import { countTags } from './noteOps.js';
 import { buildSearchSnippet, setHighlightedText, tagQueryOf } from './textHighlight.js';
+import { trashDaysLeft } from './noteOps.js';
+import { LOCKED_LABEL, isNoteHidden } from './pinLock.js';
+import { ensureUnlocked } from './pinUi.js';
 
 const FOLDERS_COLLAPSED_KEY = 'litememo_folders_collapsed';
 const FOLDER_ICONS = ['📁', '💼', '🏠', '📚', '💡', '🛒', '✈️', '🎯', '❤️', '🔧', '🗓️', '🗂️'];
@@ -196,6 +199,7 @@ export class SidebarDrawer {
     this.el.emptyTrashBtn?.addEventListener('click', async () => {
       const trashCount = store.notes.filter((n) => n.trashed).length;
       if (trashCount === 0) return;
+      if (!(await ensureUnlocked(store.notes.filter((n) => n.trashed)))) return;
       if (!confirm(`휴지통의 메모 ${trashCount}개와 첨부 이미지를 모두 영구 삭제할까요?`)) return;
       const removed = await store.emptyTrash();
       this.refreshStorageStats();
@@ -680,6 +684,15 @@ export class SidebarDrawer {
   }
 
   async executeJsonBackup({ encrypt = false, password = '' } = {}) {
+    if (
+      !encrypt &&
+      store.notes.some((n) => n.locked) &&
+      !confirm(
+        '잠긴 메모가 있습니다. 평문 백업에는 잠긴 메모의 본문이 그대로 담깁니다. 암호화 백업을 권장합니다.\n그래도 평문으로 백업할까요?'
+      )
+    ) {
+      return;
+    }
     try {
       if (store.dirty) await store.flushSave('백업 전 저장');
       this.callbacks.onToast?.(
@@ -850,6 +863,8 @@ export class SidebarDrawer {
     if (!this.pendingRestorePayload) return;
     const payload = this.pendingRestorePayload;
     this.closeRestoreModal();
+    // Replacing destroys the local notes, locked ones included.
+    if (mode === 'replace' && !(await ensureUnlocked(store.notes))) return;
     try {
       const result = await importBackupJSON(payload, mode);
       await store.reloadFromDB();
@@ -1371,7 +1386,8 @@ export class SidebarDrawer {
       item.className = `note-list-item ${note.id === store.activeNoteId ? 'is-active' : ''}`;
 
       const stats = countChecklistStats(note);
-      const preview = extractNotePreview(note);
+      const hidden = isNoteHidden(note);
+      const preview = hidden ? LOCKED_LABEL : extractNotePreview(note);
 
       const headerRow = document.createElement('div');
       headerRow.className = 'note-item-head';
@@ -1405,7 +1421,8 @@ export class SidebarDrawer {
 
       const previewEl = document.createElement('div');
       previewEl.className = 'note-item-preview';
-      setHighlightedText(previewEl, buildSearchSnippet(note, query) ?? preview, query);
+      if (hidden) previewEl.textContent = preview;
+      else setHighlightedText(previewEl, buildSearchSnippet(note, query) ?? preview, query);
 
       const metaRow = document.createElement('div');
       metaRow.className = 'note-item-meta';
@@ -1425,13 +1442,20 @@ export class SidebarDrawer {
         metaRow.appendChild(tEl);
       }
 
-      if (stats.images > 0) {
+      if (note.trashed) {
+        const badge = document.createElement('span');
+        badge.className = 'note-item-badge is-expiry';
+        const days = trashDaysLeft(note);
+        badge.textContent = days > 0 ? `${days}일 후 자동 삭제` : '곧 자동 삭제';
+        metaRow.appendChild(badge);
+      }
+      if (!hidden && stats.images > 0) {
         const badge = document.createElement('span');
         badge.className = 'note-item-badge';
         badge.textContent = `사진 ${stats.images}`;
         metaRow.appendChild(badge);
       }
-      if (stats.total > 0) {
+      if (!hidden && stats.total > 0) {
         const badge = document.createElement('span');
         badge.className = 'note-item-badge';
         badge.textContent = `✓ ${stats.done}/${stats.total}`;

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'litememo-v19';
+const CACHE_NAME = 'litememo-v20';
 const ASSETS = [
   './',
   './index.html',
@@ -25,6 +25,11 @@ const ASSETS = [
   './js/dialogs.js',
   './js/bulkSelect.js',
   './js/findInNote.js',
+  './js/wikiLink.js',
+  './js/inlineFormat.js',
+  './js/pinLock.js',
+  './js/pinUi.js',
+  './js/lightboxGallery.js',
 ];
 
 self.addEventListener('install', (event) => {

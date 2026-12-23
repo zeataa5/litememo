@@ -101,6 +101,7 @@
       <div id="sidebarTrashBar" class="sidebar-trash-bar" hidden>
         <span id="sidebarTrashCount" class="sidebar-trash-count">휴지통</span>
         <button id="emptyTrashBtn" type="button" class="sidebar-empty-trash-btn">휴지통 비우기</button>
+        <p class="sidebar-trash-hint">휴지통 메모는 30일 후 자동으로 영구 삭제됩니다</p>
       </div>
 
       <!-- Notes List -->
@@ -173,6 +174,7 @@
               <path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
           </button>
+          <button id="relockBtn" type="button" class="icon-btn" title="다시 잠그기" aria-label="다시 잠그기" hidden>🔒</button>
           <button id="pinNoteBtn" type="button" class="icon-btn" title="상단 고정" aria-label="상단 고정">
             <svg viewBox="0 0 20 20" fill="none">
               <path d="M10 3.2l2.05 4.15 4.58.67-3.31 3.23.78 4.56L10 13.65l-4.1 2.16.78-4.56-3.31-3.23 4.58-.67L10 3.2z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
@@ -199,6 +201,8 @@
               <button id="copyTextBtn" type="button" class="popover-item">본문 텍스트 복사</button>
               <button id="shareTextBtn" type="button" class="popover-item">텍스트 공유</button>
               <button id="exportMdBtn" type="button" class="popover-item">Markdown (.md) 내보내기</button>
+              <button id="lockNoteBtn" type="button" class="popover-item">메모 잠그기</button>
+              <button id="changePinBtn" type="button" class="popover-item" hidden>잠금 PIN 변경</button>
               <div class="popover-divider"></div>
               <button id="manualSaveBtn" type="button" class="popover-item">지금 즉시 저장</button>
               <button id="duplicateNoteBtn" type="button" class="popover-item">현재 메모 복제</button>
@@ -295,8 +299,23 @@
           <!-- Blocks -->
           <div id="blocksList" class="blocks-list"></div>
 
+          <!-- Shown instead of the body while a locked note is not unlocked -->
+          <div id="lockScreen" class="lock-screen" hidden>
+            <p class="lock-screen-title">🔒 잠긴 메모</p>
+            <form id="lockForm" class="lock-form">
+              <input id="lockPinInput" type="password" class="modal-input" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="PIN" aria-label="잠금 PIN" />
+              <button type="submit" class="modal-btn primary">열기</button>
+            </form>
+            <p id="lockError" class="modal-error" role="alert" hidden></p>
+          </div>
+
           <!-- Clickable tail area to append paragraph easily on mobile -->
           <div id="editorTail" class="editor-tail" aria-hidden="true"></div>
+
+          <details id="backlinksPanel" class="backlinks-panel" hidden>
+            <summary id="backlinksSummary">백링크</summary>
+            <div id="backlinksList" class="backlinks-list"></div>
+          </details>
 
           <!-- Minimal Notion-style Footer Stats -->
           <footer id="editorFooterMeta" class="editor-footer-meta"></footer>
@@ -338,6 +357,13 @@
             <span>소제목</span>
           </button>
 
+          <span class="tb-sep" aria-hidden="true"></span>
+          <button type="button" class="tb-btn tb-icon-only" data-action="fmt-bold" title="굵게 (Ctrl+B)" aria-label="굵게"><span class="tb-glyph">B</span></button>
+          <button type="button" class="tb-btn tb-icon-only" data-action="fmt-italic" title="기울임 (Ctrl+I)" aria-label="기울임"><span class="tb-glyph tb-italic">I</span></button>
+          <button type="button" class="tb-btn tb-icon-only" data-action="fmt-highlight" title="형광펜 (Ctrl+Shift+H)" aria-label="형광펜"><span class="tb-glyph tb-hl">형</span></button>
+          <button type="button" class="tb-btn tb-icon-only" data-action="fmt-code" title="인라인 코드 (Ctrl+E)" aria-label="인라인 코드"><span class="tb-glyph">`</span></button>
+          <span class="tb-sep" aria-hidden="true"></span>
+
           <button type="button" class="tb-btn" data-action="bullet" title="글머리 목록">
             <svg viewBox="0 0 20 20" fill="none">
               <circle cx="4.5" cy="6" r="1.2" fill="currentColor"/>
@@ -366,6 +392,11 @@
           <button type="button" class="tb-btn" data-action="callout" title="콜아웃 박스">
             <span class="tb-glyph">💡</span>
             <span>콜아웃</span>
+          </button>
+
+          <button type="button" class="tb-btn" data-action="code" title="코드 블록 (``` )">
+            <span class="tb-glyph">&lt;/&gt;</span>
+            <span>코드</span>
           </button>
 
           <button type="button" class="tb-btn" data-action="divider" title="구분선">
@@ -409,8 +440,11 @@
   <!-- Image Lightbox Modal -->
   <div id="imageLightbox" class="lightbox" hidden>
     <button id="lightboxCloseBtn" type="button" class="lightbox-close" aria-label="닫기">×</button>
+    <button id="lightboxPrevBtn" type="button" class="lightbox-nav is-prev" aria-label="이전 사진" hidden>‹</button>
     <img id="lightboxImg" class="lightbox-img" alt="확대 이미지" />
+    <button id="lightboxNextBtn" type="button" class="lightbox-nav is-next" aria-label="다음 사진" hidden>›</button>
     <div class="lightbox-footer">
+      <span id="lightboxCounter" class="lightbox-info"></span>
       <div id="lightboxInfo" class="lightbox-info"></div>
       <button id="lightboxSaveBtn" type="button" class="lightbox-action-btn">저장 / 공유</button>
     </div>
@@ -517,6 +551,24 @@
         <button id="tagManagerDeleteBtn" type="button" class="modal-btn danger" disabled>선택 태그 삭제</button>
         <button id="tagManagerCloseBtn" type="button" class="modal-btn ghost">닫기</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Note Lock PIN Modal -->
+  <div id="pinModal" class="modal-backdrop input-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle">
+      <h2 id="pinModalTitle" class="modal-title"></h2>
+      <p id="pinModalDesc" class="modal-desc"></p>
+      <form id="pinModalForm">
+        <input id="pinCurrentInput" type="password" class="modal-input" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="현재 PIN" aria-label="현재 PIN" />
+        <input id="pinNewInput" type="password" class="modal-input" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="새 PIN (4~8자리 숫자)" aria-label="새 PIN" />
+        <input id="pinConfirmInput" type="password" class="modal-input" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="새 PIN 확인" aria-label="새 PIN 확인" />
+        <p id="pinModalError" class="modal-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button type="submit" class="modal-btn primary">확인</button>
+          <button id="pinModalCancelBtn" type="button" class="modal-btn ghost">취소</button>
+        </div>
+      </form>
     </div>
   </div>
 

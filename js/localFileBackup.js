@@ -15,6 +15,7 @@ import {
   getImageRecord,
   importFolderBackupData,
   listImageMeta,
+  getBackupPinLock,
 } from './db.js';
 import {
   ALLOWED_IMAGE_MIMES,
@@ -323,7 +324,11 @@ async function syncToDirectoryHandle(dirHandle, expectedGen) {
 
   if (expectedGen !== unlinkGeneration) return null;
 
+  const pinLock = await getBackupPinLock(notes);
+  if (expectedGen !== unlinkGeneration) return null;
+
   const manifest = {
+    ...(pinLock ? { pinLock } : {}),
     app: 'LiteMemo',
     format: 'folder-v1',
     version: 1,
@@ -515,7 +520,8 @@ async function restoreFromDirectoryHandle(dirHandle, mode = 'merge') {
     imageRecords,
     mode,
     foldersToImport,
-    templatesToImport
+    templatesToImport,
+    validated.pinLock
   );
   return {
     notesCount: res.notesCount,

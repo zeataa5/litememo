@@ -10,6 +10,8 @@ import {
   detectImageMimeFromBytes,
   estimateBase64DecodedBytes,
   imagePathKey,
+  sanitizeCodeLang,
+  sanitizePinLock,
   sanitizeSafeId,
 } from './security.js';
 
@@ -37,6 +39,7 @@ export const ALLOWED_BLOCK_TYPES = new Set([
   'callout',
   'divider',
   'image',
+  'code',
 ]);
 
 export const ALLOWED_COVERS = new Set([
@@ -122,7 +125,9 @@ export function sanitizeBlock(raw, index = 0) {
     type,
     text: typeof raw.text === 'string' ? raw.text.slice(0, 100000) : '',
   };
-  if (type === 'todo') {
+  if (type === 'code') {
+    block.lang = sanitizeCodeLang(raw.lang);
+  } else if (type === 'todo') {
     block.checked = Boolean(raw.checked);
   } else if (type === 'callout') {
     const emoji = typeof raw.emoji === 'string' ? raw.emoji.trim().slice(0, 16) : '';
@@ -242,7 +247,7 @@ export function sanitizeNote(raw) {
       ? raw.updatedAt
       : createdAt;
 
-  return {
+  const note = {
     id,
     title,
     icon,
@@ -252,10 +257,15 @@ export function sanitizeNote(raw) {
     pinned: Boolean(raw.pinned),
     trashed: Boolean(raw.trashed),
     archived: raw.archived === true,
+    locked: raw.locked === true,
     blocks,
     createdAt,
     updatedAt,
   };
+  if (note.trashed && Number.isFinite(raw.deletedAt) && raw.deletedAt > 0) {
+    note.deletedAt = raw.deletedAt;
+  }
+  return note;
 }
 
 /**
@@ -416,7 +426,15 @@ function validateNotesEnvelope(payload) {
     throw new Error('복원할 수 있는 유효한 메모가 없습니다.');
   }
 
-  return { notes, folders, skippedNotes, skippedFolders, customTemplates, skippedTemplates };
+  return {
+    notes,
+    folders,
+    skippedNotes,
+    skippedFolders,
+    customTemplates,
+    skippedTemplates,
+    pinLock: sanitizePinLock(payload.pinLock),
+  };
 }
 
 /**
@@ -450,6 +468,7 @@ export function validateBackupPayload(payload) {
     skippedImages,
     customTemplates: envelope.customTemplates,
     skippedTemplates: envelope.skippedTemplates,
+    pinLock: envelope.pinLock,
   };
 }
 
@@ -507,6 +526,7 @@ export function validateFolderNotesManifest(payload) {
     skippedImages,
     customTemplates: envelope.customTemplates,
     skippedTemplates: envelope.skippedTemplates,
+    pinLock: envelope.pinLock,
   };
 }
 

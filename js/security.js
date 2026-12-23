@@ -543,3 +543,115 @@ export async function decryptBackupEnvelope(envelope, password) {
     throw new Error('비밀번호가 틀렸거나 암호화된 백업 파일이 손상되었습니다.');
   }
 }
+
+/* ==================== NOTE LOCK PIN ==================== */
+
+export const PIN_PATTERN = /^\d{4,8}$/;
+export const PIN_MAX_FAILURES = 5;
+export const PIN_LOCKOUT_MS = 30000;
+
+const PIN_SALT_RE = /^[A-Za-z0-9+/]{22}==$/; // 16 bytes
+const PIN_HASH_RE = /^[A-Za-z0-9+/]{43}=$/; // 32 bytes
+
+/** `{ salt, hash, iterations }` when well-formed, else null. Extra keys are dropped. */
+export function sanitizePinLock(raw) {
+  if (!isPlainObject(raw)) return null;
+  const { salt, hash, iterations } = raw;
+  if (typeof salt !== 'string' || !PIN_SALT_RE.test(salt)) return null;
+  if (typeof hash !== 'string' || !PIN_HASH_RE.test(hash)) return null;
+  if (
+    !Number.isInteger(iterations) ||
+    iterations < MIN_PBKDF2_ITERATIONS ||
+    iterations > MAX_PBKDF2_ITERATIONS
+  ) {
+    return null;
+  }
+  return { salt, hash, iterations };
+}
+
+async function derivePinHash(pin, salt, iterations) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(pin),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
+    key,
+    256
+  );
+  return bytesToBase64(new Uint8Array(bits));
+}
+
+export async function createPinLock(pin) {
+  if (!PIN_PATTERN.test(pin)) throw new Error('PIN은 4~8자리 숫자로 입력해 주세요.');
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return {
+    salt: bytesToBase64(salt),
+    hash: await derivePinHash(pin, salt, PBKDF2_ITERATIONS),
+    iterations: PBKDF2_ITERATIONS,
+  };
+}
+
+export async function verifyPin(pin, pinLock) {
+  const lock = sanitizePinLock(pinLock);
+  if (!lock || typeof pin !== 'string' || !PIN_PATTERN.test(pin)) return false;
+  const actual = await derivePinHash(pin, base64ToBytes(lock.salt), lock.iterations);
+  let diff = 0;
+  for (let i = 0; i < lock.hash.length; i++) diff |= lock.hash.charCodeAt(i) ^ actual.charCodeAt(i);
+  return diff === 0;
+}
+
+/** Consecutive-failure backoff. `storage` (optional) keeps it across reloads. */
+export class PinThrottle {
+  constructor({ now = () => Date.now(), storage = null, key = 'litememo_pin_throttle' } = {}) {
+    this.now = now;
+    this.storage = storage;
+    this.key = key;
+    this.failures = 0;
+    this.until = 0;
+    try {
+      const saved = JSON.parse(storage?.getItem(key) || 'null');
+      this.failures = Number(saved?.failures) || 0;
+      this.until = Number(saved?.until) || 0;
+    } catch {
+      /* ignore unreadable state */
+    }
+  }
+
+  remainingMs() {
+    return Math.max(0, Math.min(PIN_LOCKOUT_MS, this.until - this.now()));
+  }
+
+  fail() {
+    this.failures += 1;
+    if (this.failures >= PIN_MAX_FAILURES) {
+      this.failures = 0;
+      this.until = this.now() + PIN_LOCKOUT_MS;
+    }
+    this._persist();
+  }
+
+  succeed() {
+    this.failures = 0;
+    this.until = 0;
+    this._persist();
+  }
+
+  _persist() {
+    try {
+      this.storage?.setItem(this.key, JSON.stringify({ failures: this.failures, until: this.until }));
+    } catch {
+      /* storage unavailable */
+    }
+  }
+}
+
+/** Code block language label: a short, markdown-fence-safe token. */
+export function sanitizeCodeLang(raw) {
+  return String(raw ?? '')
+    .replace(/[^A-Za-z0-9+#._-]/g, '')
+    .slice(0, 20);
+}

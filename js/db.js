@@ -9,6 +9,7 @@
 import { assertStorageAdapter } from './storage/adapter.js';
 import { createDefaultStorageAdapter } from './storage/index.js';
 import { validateBackupPayload, remapCollidingImagesForMerge } from './backupValidator.js';
+import { sanitizePinLock } from './security.js';
 
 let activeAdapter = createDefaultStorageAdapter();
 
@@ -48,8 +49,26 @@ export function saveNote(note) {
   return activeAdapter.saveNote(note);
 }
 
-export function deleteNotePermanent(noteId) {
-  return activeAdapter.deleteNotePermanent(noteId);
+export function deleteNotePermanent(noteId, options) {
+  return activeAdapter.deleteNotePermanent(noteId, options);
+}
+
+/* ==================== NOTE LOCK ==================== */
+
+/** Stored PIN hash metadata (never the PIN itself), or null. */
+export async function getPinLock() {
+  return sanitizePinLock(await activeAdapter.getSetting('pinLock'));
+}
+
+export async function savePinLock(pinLock) {
+  const clean = sanitizePinLock(pinLock);
+  if (!clean) throw new Error('PIN 정보 형식이 올바르지 않습니다.');
+  await activeAdapter.setSetting('pinLock', clean);
+}
+
+/** The PIN hash travels with a backup only when the backup holds locked notes. */
+export async function getBackupPinLock(notes) {
+  return notes.some((n) => n.locked) ? getPinLock() : null;
 }
 
 /* ==================== FOLDERS ==================== */
@@ -208,9 +227,11 @@ export async function exportBackupStream(writeChunk) {
     activeAdapter.getAllTemplates(),
   ]);
 
+  const pinLock = await getBackupPinLock(notes);
   const header =
     '{"app":"LiteMemo","version":1,"exportedAt":' +
     JSON.stringify(new Date().toISOString()) +
+    (pinLock ? `,"pinLock":${JSON.stringify(pinLock)}` : '') +
     ',"folders":' +
     JSON.stringify(folders) +
     ',"notes":' +
@@ -251,8 +272,10 @@ export async function exportBackupJSON() {
     const dataUrl = await blobToDataUrl(img.blob);
     serializedImages.push(serializeImageRecord(img, dataUrl));
   }
+  const pinLock = await getBackupPinLock(notes);
 
   return {
+    ...(pinLock ? { pinLock } : {}),
     app: 'LiteMemo',
     version: 1,
     exportedAt: new Date().toISOString(),
@@ -265,20 +288,27 @@ export async function exportBackupJSON() {
 
 /**
  * Merge mode only: keeps backup images from overwriting local images used by kept local notes
- * (colliding backup images are imported under a new id). Replace mode is untouched.
+ * (colliding backup images are imported under a new id), and never lets a backup drop the lock
+ * of a locally locked note. Replace mode is untouched.
  */
-async function protectLocalImagesOnMerge(notes, images, mode) {
-  if (mode !== 'merge' || !images.length) return { notes, images };
+async function protectLocalDataOnMerge(notes, images, mode) {
+  if (mode !== 'merge' || (!images.length && !notes.length)) return { notes, images };
   const [localNotes, localMetas] = await Promise.all([
     activeAdapter.getAllNotes(),
     activeAdapter.listImageMeta(),
   ]);
+  const lockedIds = new Set(localNotes.filter((n) => n.locked).map((n) => n.id));
   return remapCollidingImagesForMerge(
-    notes,
+    notes.map((n) => (lockedIds.has(n.id) ? { ...n, locked: true } : n)),
     images,
     localNotes,
     localMetas.map((m) => m.id)
   );
+}
+
+/** A merge keeps the local PIN; a replace (or a device without one) adopts the backup's. */
+async function restorePinLock(pinLock, mode) {
+  if (pinLock && (mode === 'replace' || !(await getPinLock()))) await savePinLock(pinLock);
 }
 
 /**
@@ -291,9 +321,11 @@ export async function importBackupJSON(payload, mode = 'merge') {
     throw new Error('지원하지 않는 복원 모드입니다.');
   }
 
-  const { notes, folders, images, customTemplates, skippedNotes, skippedFolders, skippedImages } =
-    validateBackupPayload(payload);
-  const safe = await protectLocalImagesOnMerge(notes, images, mode);
+  const {
+    notes, folders, images, customTemplates, pinLock, skippedNotes, skippedFolders, skippedImages,
+  } = validateBackupPayload(payload);
+  const safe = await protectLocalDataOnMerge(notes, images, mode);
+  await restorePinLock(pinLock, mode);
   await activeAdapter.importData(safe.notes, safe.images, mode, folders, customTemplates);
 
   return {
@@ -314,12 +346,14 @@ export async function importFolderBackupData(
   images,
   mode = 'merge',
   folders = [],
-  templates = null
+  templates = null,
+  pinLock = null
 ) {
   if (mode !== 'merge' && mode !== 'replace') {
     throw new Error('지원하지 않는 복원 모드입니다.');
   }
-  const safe = await protectLocalImagesOnMerge(notes, images, mode);
+  const safe = await protectLocalDataOnMerge(notes, images, mode);
+  await restorePinLock(pinLock, mode);
   await activeAdapter.importData(safe.notes, safe.images, mode, folders, templates);
   return {
     notesCount: notes.length,

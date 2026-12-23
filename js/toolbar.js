@@ -231,6 +231,21 @@ export class KeyboardToolbar {
         case 'divider':
           this.handlers.onInsertBlock?.(action);
           break;
+        case 'code':
+          this.handlers.onInsertBlock?.('code');
+          break;
+        case 'fmt-bold':
+          this.handlers.onFormat?.('**');
+          break;
+        case 'fmt-italic':
+          this.handlers.onFormat?.('*');
+          break;
+        case 'fmt-highlight':
+          this.handlers.onFormat?.('==');
+          break;
+        case 'fmt-code':
+          this.handlers.onFormat?.('`');
+          break;
         case 'move-up':
           this.handlers.onMoveBlock?.(-1);
           break;
@@ -295,7 +310,7 @@ export class KeyboardToolbar {
       let isActive = false;
       if (action === 'heading') {
         isActive = activeType === 'h1' || activeType === 'h2' || activeType === 'h3';
-      } else if (['todo', 'bullet', 'numbered', 'toggle', 'quote', 'callout'].includes(action)) {
+      } else if (['todo', 'bullet', 'numbered', 'toggle', 'quote', 'callout', 'code'].includes(action)) {
         isActive = activeType === action;
       }
       btn.classList.toggle('is-active', isActive);

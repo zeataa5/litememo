@@ -15,7 +15,11 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const TIMEOUT_MS = 60_000;
-const TEST_PAGES = ['tests/security-selftest.html', 'tests/features-selftest.html'];
+const TEST_PAGES = [
+  'tests/security-selftest.html',
+  'tests/features-selftest.html',
+  'tests/batch3-selftest.html',
+];
 const MAX_REPORT_BYTES = 1024 * 1024;
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',

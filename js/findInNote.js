@@ -56,6 +56,8 @@ export class FindInNote {
 
   open() {
     this.el.bar.hidden = false;
+    // Formatted blocks show raw text while finding, so match offsets line up.
+    this.el.editorBody.classList.add('is-finding');
     this.el.input.focus();
     this.el.input.select();
     this.refresh({ reset: true });
@@ -64,6 +66,7 @@ export class FindInNote {
   close() {
     if (!this.isOpen()) return;
     this.el.bar.hidden = true;
+    this.el.editorBody.classList.remove('is-finding');
     this.clearPaint();
     for (const wrap of this.revealed) wrap.hidden = !wrap.closest('.is-toggle-open');
     this.revealed.clear();
@@ -111,6 +114,10 @@ export class FindInNote {
 
   refresh({ reset = false } = {}) {
     this.clearPaint();
+    for (const field of this.el.blocksList.querySelectorAll('.is-rendered textarea')) {
+      field.style.height = 'auto';
+      field.style.height = `${field.scrollHeight}px`;
+    }
     const query = this.el.input.value;
     const fields = [this.el.titleInput, ...this.el.blocksList.querySelectorAll(FIELD_SELECTOR)];
     this.matches = [];
@@ -147,7 +154,11 @@ export class FindInNote {
         this.matches.push({ field, container, start, end, range });
       }
     }
-    if (painted.length) CSS.highlights.set('find-results', new Highlight(...painted));
+    if (painted.length) {
+      const highlight = new Highlight();
+      for (const range of painted) highlight.add(range);
+      CSS.highlights.set('find-results', highlight);
+    }
 
     this.index = reset ? 0 : Math.min(this.index, Math.max(0, this.matches.length - 1));
     this.activate(reset);
